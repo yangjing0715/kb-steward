@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""kb.py — kb-steward 统一纯标准库核心工具（7 个命令，零第三方依赖）。
+"""kb.py — kb-steward 核心工具（纯 Python 标准库，Windows / macOS / Linux 通用）。
 
 命令：
-    status    工作区范围、模式、解析器与目录概况（首步固定调用）
-    probe     多格式体检、编码打分、缓存抽取、重复组与目录树认证
-    grep      缓存全文检索与原文引文逐字/近似核验（--quote）
-    read      缓存分页/分行小窗读取与 PDF/DOCX 原生批注（--annots）
-    register  坏件门禁后登记资料到 knowledge/sources.json
-    check     核对已登记资料哈希篡改、缺失与未登记文件
-    snapshot / rollback  写前快照（含新建追踪）与一键原子回滚
+    status         工作范围、模式、可读格式与目录概况（第一步固定调用）
+    probe          体检：坏件、真实类型、编码、精确重复、跳过项计数；小目录同时抽取正文
+    grep           在资料里检索（自动核对原文是否改过；报告读不出、未参与检索的文件数）
+    read           按页 / 行 / 字符偏移读取窗口
+    quote          严格核对一句原文或一个数字是否出自某文件
+    register       登记资料（养库模式），支持 --supersedes
+    check          核对已登记资料是否被改、缺失、未登记
+    snapshot       写前留底；写完用 --seal 封存「本 Skill 写了哪些文件」
+    rollback       只撤销本 Skill 写过、且封存后没被别人动过的文件
+    remote-parse   可选：经用户同意后，把指定 PDF 交给 Uni-Parser 解析（先报页数与费用）
 """
 
 from __future__ import annotations
@@ -25,14 +28,38 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
-import zlib
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 SOURCES_FILE = os.path.join("knowledge", "sources.json")
 RAW_DIR = "raw"
+TOOL_DIRS = {
+    ".git", ".kb", ".dsh", ".svn", ".hg", "__pycache__", "__MACOSX", ".Trash", ".Trashes",
+    ".Spotlight-V100", ".fseventsd", ".ipynb_checkpoints", ".venv", "venv", ".idea", ".vscode",
+    ".cache", ".pytest_cache", "node_modules",
+}
+SILENT_DIRS = {".git", ".kb", ".dsh", ".svn", ".hg", "__pycache__", "__MACOSX", ".Trash", ".Trashes", ".Spotlight-V100",
+               ".fseventsd", ".idea", ".vscode", ".pytest_cache", ".ipynb_checkpoints"}  # 不可能放资料，跳过不计数
+JUNK_FILES = {".DS_Store", "Thumbs.db", "desktop.ini", "Icon\r"}
+READ_CAP = 5000
+READ_HARD_CAP = 20000
+LARGE_DIR = 500
+UNIPARSER_YUAN_PER_PAGE = 0.05
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
+
+class NotReadable(Exception):
+    def __init__(self, rec):
+        super().__init__(rec.get("status"))
+        self.rec = rec
+
+
+class Missing(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------- 基础
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -42,1023 +69,1597 @@ def _cwd() -> str:
     return os.path.realpath(os.getcwd())
 
 
-def _guard(path: str) -> str:
-    """路径守卫：拒绝工作目录以外的路径与绝对越界路径，退出码 2。"""
+def _inside(real: str) -> bool:
     base = _cwd()
-    if os.path.isabs(path):
-        real = os.path.realpath(path)
-        if not (real == base or real.startswith(base + os.sep)):
-            print(f"[拦截] 越界路径不在当前工作目录内: {path}", file=sys.stderr)
-            sys.exit(2)
-        return os.path.relpath(real, base)
-    real = os.path.realpath(os.path.join(base, path))
-    if not (real == base or real.startswith(base + os.sep)):
-        print(f"[拦截] 路径逃逸出当前工作目录: {path}", file=sys.stderr)
+    return real == base or real.startswith(base + os.sep)
+
+
+def _guard(path: str) -> str:
+    """路径守卫：解析后落在工作目录以外的路径一律拒绝（退出码 2）。"""
+    real = os.path.realpath(path if os.path.isabs(path) else os.path.join(_cwd(), path))
+    if not _inside(real):
+        print(f"[拦截] 路径不在当前工作目录内: {path}", file=sys.stderr)
         sys.exit(2)
-    rel = os.path.relpath(real, base)
+    rel = os.path.relpath(real, _cwd())
     return "." if rel == "." else rel
 
 
 def _is_maintain() -> bool:
-    return (
-        os.path.isfile(SOURCES_FILE)
-        or os.path.isfile(os.path.join("knowledge", "INDEX.md"))
-        or os.path.isfile(os.path.join("knowledge", "index.md"))
-    )
+    return os.path.isfile(SOURCES_FILE)
+
+
+def _must_inside(path: str) -> str:
+    """派生数据或知识库目录如果是指向工作区外的链接，拒绝写入。"""
+    real = os.path.realpath(path)
+    if os.path.lexists(path) and not _inside(real):
+        print(f"[拦截] ./{path} 指向工作区以外，不往那里写数据", file=sys.stderr)
+        sys.exit(2)
+    return path
 
 
 def _kb_dir() -> str:
-    if _is_maintain():
-        return os.path.join("knowledge", ".kb")
-    if os.path.isdir("work"):
-        return os.path.join("work", ".kb")
-    return ".kb"
+    """派生数据目录。一旦建立就固定，不随模式或 work/ 目录变化。"""
+    for cand in (".kb", os.path.join("work", ".kb")):
+        if os.path.lexists(cand):
+            return _must_inside(cand)
+    return _must_inside(os.path.join("work", ".kb") if os.path.isdir("work") else ".kb")
 
 
 def _snap_root() -> str:
-    return os.path.join("knowledge", "snapshots") if _is_maintain() else os.path.join(_kb_dir(), "snapshots")
+    return os.path.join(_kb_dir(), "snapshots")
 
 
-def _log_file() -> str:
-    return os.path.join("knowledge", "log.md") if _is_maintain() else os.path.join(_kb_dir(), "log.md")
+def _log(line: str) -> None:
+    p = os.path.join(_kb_dir(), "log.md")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(f"- [{_now()}] {line}\n")
 
 
 def _sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
+        for chunk in iter(lambda: f.read(1 << 16), b""):
             h.update(chunk)
     return h.hexdigest()
 
+
+def _walk_files(targets: list[str]) -> tuple[list[str], dict]:
+    """遍历文件。工具目录跳过并计数；指向工作区外的链接拦截并计数；隐藏子目录照常扫描。"""
+    files, skipped = [], defaultdict(int)
+    for t in targets:
+        rel = _guard(t)
+        if os.path.isfile(rel):
+            files.append(rel)
+            continue
+        if not os.path.isdir(rel):
+            continue
+        def _err(_e, sk=skipped):
+            sk["没有权限读取的目录"] += 1
+        for root, dirs, fnames in os.walk(rel, onerror=_err):
+            keep = []
+            for d in sorted(dirs):
+                full = os.path.join(root, d)
+                if d in TOOL_DIRS:
+                    if d not in SILENT_DIRS:
+                        skipped["程序环境或缓存目录（venv、node_modules、.cache 等）"] += 1
+                elif os.path.islink(full) and not _inside(os.path.realpath(full)):
+                    skipped["指向工作区外的链接"] += 1
+                else:
+                    keep.append(d)
+            dirs[:] = keep
+            for fn in sorted(fnames):
+                p = os.path.normpath(os.path.join(root, fn))
+                if os.path.islink(p) and not _inside(os.path.realpath(p)):
+                    skipped["指向工作区外的链接"] += 1
+                    continue
+                files.append(p)
+    return sorted(set(files)), dict(skipped)
+
+
+def _skip_note(skipped: dict) -> str:
+    if not skipped:
+        return ""
+    return "；跳过 " + "、".join(f"{k} {v} 个" for k, v in skipped.items())
+
+
+# ----------------------------------------------------------------------------- 类型与编码
 
 def _detect_real_type(path: str, head: bytes) -> str:
     ext = os.path.splitext(path)[1].lower()
     if head.startswith(b"%PDF-"):
         return "pdf"
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "ole"
     if head.startswith(b"PK\x03\x04"):
         try:
-            with zipfile.ZipFile(path, "r") as zf:
+            with zipfile.ZipFile(path) as zf:
                 names = set(zf.namelist())
-                if "word/document.xml" in names:
-                    return "docx"
-                if "ppt/presentation.xml" in names:
-                    return "pptx"
-                if "xl/workbook.xml" in names:
-                    return "xlsx"
+            if "word/document.xml" in names:
+                return "docx"
+            if "ppt/presentation.xml" in names:
+                return "pptx"
+            if "xl/workbook.xml" in names:
+                return "xlsx"
         except Exception:
             pass
         return "zip"
-    if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF")):
+    if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"II*\x00", b"MM\x00*")) or head[8:12] == b"WEBP":
         return "image"
     if head.lstrip()[:15].lower().startswith((b"<!doctype html", b"<html")):
         return "html"
-    if b"\x00" in head[:512] and ext not in (".txt", ".md", ".csv", ".tsv", ".json", ".xml"):
-        return "binary"
+    if b"\x00" in head[:512] and not head.startswith((b"\xff\xfe", b"\xfe\xff")) and ext not in (".txt", ".md", ".csv", ".tsv"):
+        if not _looks_utf16(head):
+            return "binary"
     return "text"
 
 
-def _score_text(text: str) -> float:
-    if not text:
+def _looks_utf16(raw: bytes) -> str:
+    sample = raw[:2000]
+    if len(sample) < 4:
+        return ""
+    half = len(sample) // 2
+    even = sum(1 for i in range(0, half * 2, 2) if sample[i] == 0) / half
+    odd = sum(1 for i in range(1, half * 2, 2) if sample[i] == 0) / half
+    if odd > 0.25 and even < 0.1:
+        return "utf-16-le"
+    if even > 0.25 and odd < 0.1:
+        return "utf-16-be"
+    return ""
+
+
+def _cjk_score(enc: str, text: str) -> float:
+    s = text[:4000]
+    if not s:
         return 0.0
     good = 0
-    for ch in text[:4000]:
+    for ch in s:
         cp = ord(ch)
-        if 0x4E00 <= cp <= 0x9FFF or 0x20 <= cp <= 0x7E or ch in "\r\n\t，。！？、；：（）《》【】“”‘’—…":
+        if (0x20 <= cp <= 0x7E) or ch in "\r\n\t" or (0x4E00 <= cp <= 0x9FFF) or (0x3000 <= cp <= 0x303F) \
+                or (0xFF00 <= cp <= 0xFFEF) or (0x3040 <= cp <= 0x30FF):
             good += 1
-    return good / min(len(text), 4000)
+    score = good / len(s)
+    kana = sum(1 for ch in s if 0x3040 <= ord(ch) <= 0x30FF) / len(s)
+    if enc in ("shift_jis", "euc_jp"):
+        score += 0.2 if kana > 0.05 else -0.5
+    return score
 
 
-def _garble_ratio(text: str) -> float:
-    if not text:
-        return 1.0
-    sample = text[:8000]
-    bad = 0
-    for ch in sample:
-        cp = ord(ch)
-        if ch == "\ufffd" or (0xE000 <= cp <= 0xF8FF) or (cp < 32 and ch not in "\r\n\t\f"):
-            bad += 1
-    return round(bad / len(sample), 4)
-
-
-def _decode_text_smart(raw: bytes) -> tuple[str, str, float]:
+def _decode_text(raw: bytes) -> tuple[str, str, bool]:
+    """按固定顺序严格解码。返回 (文本, 编码, 是否可信)。合法 UTF-8 一律接受。"""
     if raw.startswith(b"\xef\xbb\xbf"):
-        t = raw.decode("utf-8-sig", errors="strict")
-        return t, "utf-8-sig", round(_score_text(t), 3)
+        return raw[3:].decode("utf-8", errors="replace"), "utf-8-sig", True
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        t = raw.decode("utf-16", errors="strict")
-        return t, "utf-16-bom", round(_score_text(t), 3)
-    # 无 BOM UTF-16 检测：偶数字节且奇/偶位 \x00 占比高
-    if len(raw) >= 4 and len(raw) % 2 == 0:
-        sample = raw[:2000]
-        even_z = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0) / (len(sample) // 2)
-        odd_z = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0) / (len(sample) // 2)
-        if odd_z > 0.25 and even_z < 0.1:
-            try:
-                t = raw.decode("utf-16-le")
-                return t, "utf-16-le", round(_score_text(t), 3)
-            except UnicodeDecodeError:
-                pass
-        elif even_z > 0.25 and odd_z < 0.1:
-            try:
-                t = raw.decode("utf-16-be")
-                return t, "utf-16-be", round(_score_text(t), 3)
-            except UnicodeDecodeError:
-                pass
+        try:
+            return raw.decode("utf-16"), "utf-16", True
+        except UnicodeDecodeError:
+            pass
+    u16 = _looks_utf16(raw)
+    if u16:
+        try:
+            return raw.decode(u16), u16, True
+        except UnicodeDecodeError:
+            pass
     try:
-        t = raw.decode("utf-8", errors="strict")
-        return t, "utf-8", round(_score_text(t), 3)
+        return raw.decode("utf-8"), "utf-8", True
     except UnicodeDecodeError:
         pass
     best = ("", "unknown", 0.0)
-    for enc in ("gb18030", "big5"):
+    for enc in ("gb18030", "big5", "shift_jis", "euc_jp"):
         try:
-            t = raw.decode(enc, errors="strict")
-            sc = _score_text(t)
-            if sc > best[2]:
-                best = (t, enc, round(sc, 3))
+            t = raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return best
+        sc = _cjk_score(enc, t)
+        if sc > best[2]:
+            best = (t, enc, sc)
+    return best[0], best[1], best[2] >= 0.85
 
 
-def _extract_docx(path: str) -> tuple[str, bool]:
-    lines = []
-    has_rev = False
-    with zipfile.ZipFile(path, "r") as zf:
-        root = ET.fromstring(zf.read("word/document.xml"))
-    if root.find(f".//{W_NS}ins") is not None or root.find(f".//{W_NS}del") is not None:
-        has_rev = True
-    body = root.find(f"{W_NS}body")
-    if body is None:
-        return "", has_rev
-    for child in body:
-        if child.tag == f"{W_NS}p":
-            parts = []
-            for elem in child:
-                if elem.tag == f"{W_NS}ins":
-                    t = "".join(x.text for x in elem.iter(f"{W_NS}t") if x.text)
-                    if t:
-                        parts.append(f"[+修订:{t}]")
-                elif elem.tag == f"{W_NS}del":
-                    t = "".join(x.text for x in elem.iter(f"{W_NS}delText") if x.text)
-                    if t:
-                        parts.append(f"[-删改:{t}]")
-                else:
-                    parts.append("".join(x.text for x in elem.iter(f"{W_NS}t") if x.text))
-            txt = "".join(parts).strip()
-            if txt:
-                lines.append(txt)
-        elif child.tag == f"{W_NS}tbl":
-            for tr in child.findall(f"{W_NS}tr"):
-                cells = [
-                    " ".join("".join(t.text for t in p.iter(f"{W_NS}t") if t.text).strip() for p in tc.findall(f"{W_NS}p")).strip()
-                    for tc in tr.findall(f"{W_NS}tc")
-                ]
-                if any(cells):
-                    lines.append(" | ".join(cells))
-    return "\n".join(lines), has_rev
+def _garble_ratio(text: str) -> float:
+    sample = text[:8000]
+    if not sample:
+        return 1.0
+    bad = sum(1 for ch in sample if ch == "�" or 0xE000 <= ord(ch) <= 0xF8FF
+              or (ord(ch) < 32 and ch not in "\r\n\t\f"))
+    return round(bad / len(sample), 4)
 
 
-def _extract_pptx(path: str) -> tuple[str, int]:
-    """纯标准库提取 PPTX 每页文字与演讲者备注，按幻灯片分页（\\f）。"""
-    slides_out = []
-    with zipfile.ZipFile(path, "r") as zf:
-        names = set(zf.namelist())
-        slide_files = sorted(
-            (n for n in names if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
-            key=lambda x: int(re.search(r"(\d+)\.xml$", x).group(1)),
-        )
-        for sf in slide_files:
-            num = int(re.search(r"(\d+)\.xml$", sf).group(1))
-            root = ET.fromstring(zf.read(sf))
-            texts = [el.text.strip() for el in root.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
-            nf = f"ppt/notesSlides/notesSlide{num}.xml"
-            notes = []
-            if nf in names:
-                nroot = ET.fromstring(zf.read(nf))
-                notes = [el.text.strip() for el in nroot.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
-            body = "\n".join(texts)
-            if notes:
-                body += "\n[备注] " + " ".join(notes)
-            slides_out.append(f"[Slide {num}]\n{body}".strip())
-    return "\f".join(slides_out), max(1, len(slides_out))
+# ----------------------------------------------------------------------------- PDF
 
-
-def _extract_xlsx(path: str) -> tuple[str, int]:
-    """纯标准库盘点 XLSX 工作表名、行列数与单元格文本（不做公式重算与日期换算）。"""
-    sheets_out = []
-    with zipfile.ZipFile(path, "r") as zf:
-        names = set(zf.namelist())
-        shared = []
-        if "xl/sharedStrings.xml" in names:
-            sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in sroot:
-                if si.tag.endswith("}si"):
-                    shared.append("".join(t.text for t in si.iter() if t.tag.endswith("}t") and t.text))
-        sheet_names = []
-        if "xl/workbook.xml" in names:
-            wroot = ET.fromstring(zf.read("xl/workbook.xml"))
-            for sh in wroot.iter():
-                if sh.tag.endswith("}sheet") and sh.attrib.get("name"):
-                    sheet_names.append(sh.attrib["name"])
-        sheet_files = sorted(
-            (n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)),
-            key=lambda x: int(re.search(r"(\d+)\.xml$", x).group(1)),
-        )
-        for idx_s, sf in enumerate(sheet_files):
-            sname = sheet_names[idx_s] if idx_s < len(sheet_names) else f"Sheet{idx_s + 1}"
-            root = ET.fromstring(zf.read(sf))
-            rows_txt, max_c = [], 0
-            for row in root.iter():
-                if not row.tag.endswith("}row"):
-                    continue
-                vals = []
-                for c in row:
-                    if not c.tag.endswith("}c"):
-                        continue
-                    ct = c.attrib.get("t", "")
-                    val = ""
-                    if ct == "inlineStr":
-                        val = "".join(t.text for t in c.iter() if t.tag.endswith("}t") and t.text)
-                    else:
-                        v_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
-                        if v_el is not None and v_el.text is not None:
-                            if ct == "s":
-                                try:
-                                    val = shared[int(v_el.text)]
-                                except Exception:
-                                    val = v_el.text
-                            else:
-                                val = v_el.text
-                    if val.strip():
-                        vals.append(val.strip())
-                if vals:
-                    max_c = max(max_c, len(vals))
-                    if len(rows_txt) < 400:
-                        rows_txt.append(" | ".join(vals))
-            header = f"[Sheet: {sname}] (non_empty_rows={len(rows_txt)}, max_cols={max_c})"
-            sheets_out.append(header + ("\n" + "\n".join(rows_txt) if rows_txt else ""))
-    return "\f".join(sheets_out), max(1, len(sheets_out))
-
-
-def _extract_pdf_uniparser(path: str, sha: str, size: int) -> tuple[str, str, int, str]:
-    """按需调用公司开源 Uni-Parser CLI（仅在用户明确授权传入 --parser uniparser 时调用），写上传日志。"""
-    up = shutil.which("uniparser")
-    if not up:
-        return "", "uniparser", 0, "uniparser_not_installed"
-    tmp_out = os.path.join(_kb_dir(), "tmp_uniparser", sha[:12])
-    os.makedirs(tmp_out, exist_ok=True)
-    try:
-        res = subprocess.run([up, "parse", os.path.abspath(path), "-o", os.path.abspath(tmp_out)],
-                             capture_output=True, text=True, timeout=180)
-        if res.returncode != 0:
-            res = subprocess.run([up, "parse", os.path.abspath(path)],
-                                 cwd=tmp_out, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0:
-            return "", "uniparser", 0, f"uniparser_failed:{(res.stderr or res.stdout)[:120].strip()}"
-        md_files = []
-        for r, _, fns in os.walk(tmp_out):
-            for fn in sorted(fns):
-                if fn.lower().endswith(".md"):
-                    md_files.append(os.path.join(r, fn))
-        if not md_files:
-            return "", "uniparser", 0, "uniparser_no_markdown_output"
-        txt = open(md_files[0], "r", encoding="utf-8", errors="replace").read()
-        os.makedirs(os.path.dirname(os.path.abspath(_log_file())), exist_ok=True)
-        with open(_log_file(), "a", encoding="utf-8") as lf:
-            lf.write(f"- [{_now()}] uniparser_upload path=./{path} sha={sha[:8]} size={size}\n")
-        pages = max(1, txt.count("\f") + 1)
-        return txt, "uniparser", pages, ""
-    except Exception as exc:
-        return "", "uniparser", 0, f"uniparser_error:{exc}"
-    finally:
-        shutil.rmtree(tmp_out, ignore_errors=True)
-
-
-def _extract_pdf(path: str, parser: str = "auto", sha: str = "", size: int = 0) -> tuple[str, str, int, str]:
-    """返回 (text, extractor, pages, err_reason)。"""
-    if parser == "uniparser":
-        return _extract_pdf_uniparser(path, sha, size)
-    pdftotext = shutil.which("pdftotext")
-    if pdftotext:
-        res = subprocess.run([pdftotext, "-layout", path, "-"], capture_output=True, text=True)
-        if res.returncode == 0:
-            txt = res.stdout
-            pages = max(1, txt.count("\f") + (0 if txt.endswith("\f") else 1))
-            return txt, "pdftotext", pages, ""
-        err = (res.stderr or "").lower()
+def _pdf_text(path: str) -> tuple[str | None, int, str]:
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None, 0, "no_pdf_parser：本机没有 pdftotext，也未用 Uni-Parser 解析过此文件"
+    res = subprocess.run([exe, "-enc", "UTF-8", path, "-"], capture_output=True)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").lower()
         if "password" in err or "encrypt" in err:
-            return "", "pdftotext", 0, "encrypted_pdf"
-    # 纯标准库兜底（仅提取未加密流中可读片段并受质量门禁约束）
-    data = open(path, "rb").read()
-    pages = max(1, len(re.findall(rb"/Type\s*/Page\b", data)))
-    chunks = []
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
-        blob = m.group(1)
-        try:
-            blob = zlib.decompress(blob)
-        except Exception:
-            pass
-        for tm in re.findall(rb"\(([^()]{2,200})\)", blob):
-            s = tm.decode("latin-1", errors="ignore")
-            if any(c.isalnum() for c in s):
-                chunks.append(s)
-    return "\n".join(chunks), "stdlib-fallback", pages, ""
+            return None, 0, "encrypted_pdf：PDF 已加密"
+        return None, 0, f"pdftotext_failed：{err[:100].strip()}"
+    txt = res.stdout.decode("utf-8", errors="replace")
+    pages = max(1, txt.count("\f") + (0 if txt.endswith("\f") else 1))
+    return txt, pages, ""
 
 
-def _lang_hint(text: str) -> str:
-    s = text[:2000]
-    zh = sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
-    en = sum(1 for c in s if ("a" <= c.lower() <= "z"))
-    if zh > 20 and en > 40:
-        return "mixed"
-    return "zh" if zh >= en / 3 and zh > 5 else "en"
-
-
-def _probe_one(rel: str, extract: bool = True, parser: str = "auto") -> dict:
-    ext = os.path.splitext(rel)[1].lower()
-    base = {"path": rel, "sha256": None, "size": 0, "real_type": "unknown", "status": "ok",
-            "reason": None, "encoding": None, "extractor": None, "pages": 1, "chars": 0,
-            "garble_ratio": 0.0, "has_revisions": False, "lang": None, "preview": ""}
+def _pdf_page_count(path: str) -> int:
     try:
-        size = os.path.getsize(rel)
-        base["size"] = size
-        if size == 0:
-            base.update(status="empty", reason="empty_file")
-            return base
-        with open(rel, "rb") as f:
-            head = f.read(1024)
-            f.seek(max(0, size - 2048))
-            tail = f.read(2048)
-        sha = _sha256(rel)
-        base["sha256"] = sha
-    except PermissionError:
-        base.update(status="unreadable", reason="permission_denied")
-        return base
-    except OSError as exc:
-        base.update(status="unreadable", reason=str(exc))
-        return base
-
-    rtype = _detect_real_type(rel, head)
-    base["real_type"] = rtype
-
-    # 容器完整性门禁（文件头 + 扩展名交叉核对）
-    if ext == ".pdf" or rtype == "pdf":
-        if rtype != "pdf":
-            base.update(status="corrupt", reason=f"ext_mismatch:expected_pdf_got_{rtype}")
-            return base
-        if size < 100 or b"%%EOF" not in tail:
-            base.update(status="corrupt", reason="truncated_pdf_missing_eof")
-            return base
-    elif ext in (".docx", ".xlsx", ".pptx", ".zip") or rtype in ("docx", "xlsx", "pptx", "zip"):
-        try:
-            with zipfile.ZipFile(rel, "r") as zf:
-                bad = zf.testzip()
-                if bad is not None:
-                    base.update(status="corrupt", reason=f"corrupt_zip_member:{bad}")
-                    return base
-        except Exception:
-            base.update(status="corrupt", reason="invalid_zip_or_office")
-            return base
-
-    if rtype in ("image", "binary", "zip"):
-        base.update(status="unsupported", reason=f"non_text_format:{rtype}")
-        return base
-
-    if not extract:
-        base.update(status="unextracted", reason="metadata_only_large_dir")
-        return base
-
-    text = ""
-    if rtype == "pdf":
-        text, extor, pages, err = _extract_pdf(rel, parser=parser, sha=sha, size=size)
-        base["extractor"], base["pages"] = extor, pages
-        if err:
-            base.update(status="unreadable", reason=err)
-            return base
-        eff = len(re.sub(r"\s+", "", text))
-        if eff == 0 or (pages >= 2 and eff / pages < 20):
-            base.update(status="no_text", reason="scanned_or_low_text_pdf_need_ocr", chars=len(text))
-            return base
-    elif rtype == "docx":
-        try:
-            text, has_rev = _extract_docx(rel)
-            base["extractor"], base["has_revisions"] = "docx-xml", has_rev
-        except Exception as exc:
-            base.update(status="corrupt", reason=f"docx_parse_error:{exc}")
-            return base
-    elif rtype == "pptx":
-        try:
-            text, pages = _extract_pptx(rel)
-            base["extractor"], base["pages"] = "pptx-xml", pages
-        except Exception as exc:
-            base.update(status="corrupt", reason=f"pptx_parse_error:{exc}")
-            return base
-    elif rtype == "xlsx":
-        try:
-            text, pages = _extract_xlsx(rel)
-            base["extractor"], base["pages"] = "xlsx-xml", pages
-        except Exception as exc:
-            base.update(status="corrupt", reason=f"xlsx_parse_error:{exc}")
-            return base
-    else:
-        raw = open(rel, "rb").read()
-        text, enc, conf = _decode_text_smart(raw)
-        base["encoding"], base["extractor"] = enc, "text-decode"
-        if conf < 0.6 or enc == "unknown":
-            base.update(status="garbled", reason=f"low_encoding_confidence:{conf}")
-            return base
-
-    gr = _garble_ratio(text)
-    base["chars"], base["garble_ratio"] = len(text), gr
-    if gr > 0.08:
-        base.update(status="garbled", reason=f"high_garble_ratio:{gr}")
-        return base
-    if base.get("extractor") == "stdlib-fallback":
-        good_c = sum(1 for c in text if c.isalnum() or ("\u4e00" <= c <= "\u9fff") or c in " .,;:!?()-_/\n")
-        words = len(re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,}", text))
-        if (len(text) > 0 and good_c / len(text) < 0.55) or words < 8:
-            base.update(status="garbled", reason="stdlib_low_readability_need_pdf_parser")
-            return base
-
-    base["lang"] = _lang_hint(text)
-    preview = re.sub(r"\s+", " ", text).strip()[:160]
-    base["preview"] = preview
-    cache_dir = os.path.join(_kb_dir(), "cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    with open(os.path.join(cache_dir, f"{sha[:16]}.txt"), "w", encoding="utf-8") as cf:
-        cf.write(text)
-    return base
+        data = open(path, "rb").read()
+    except OSError:
+        return 0
+    m = re.findall(rb"/Count\s+(\d+)", data)
+    if m:
+        return max(int(x) for x in m)
+    return max(1, len(re.findall(rb"/Type\s*/Page\b", data)))
 
 
-def _load_index() -> dict[str, dict]:
-    p = os.path.join(_kb_dir(), "index.jsonl")
+# ----------------------------------------------------------------------------- Word
+
+def _num_fmt(n: int, fmt: str) -> str:
+    if fmt == "lowerLetter":
+        return chr(96 + (n - 1) % 26 + 1)
+    if fmt == "upperLetter":
+        return chr(64 + (n - 1) % 26 + 1)
+    if fmt in ("lowerRoman", "upperRoman"):
+        vals = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+                (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+        out, k = "", n
+        for v, s in vals:
+            while k >= v:
+                out += s
+                k -= v
+        return out.upper() if fmt == "upperRoman" else out
+    if fmt in ("chineseCounting", "chineseCountingThousand", "ideographTraditional", "japaneseCounting"):
+        digits = "零一二三四五六七八九"
+        if n < 10:
+            return digits[n]
+        if n < 20:
+            return "十" + (digits[n % 10] if n % 10 else "")
+        if n < 100:
+            return digits[n // 10] + "十" + (digits[n % 10] if n % 10 else "")
+        return str(n)
+    if fmt == "bullet":
+        return "•"
+    if fmt == "none":
+        return ""
+    return str(n)
+
+
+def _docx_numbering(zf: zipfile.ZipFile, names: set) -> dict:
+    """numId -> {ilvl: (fmt, lvlText, start)}"""
+    if "word/numbering.xml" not in names:
+        return {}
+    root = ET.fromstring(zf.read("word/numbering.xml"))
+    abstract = {}
+    for an in root.findall(W + "abstractNum"):
+        aid = an.get(W + "abstractNumId")
+        lv = {}
+        for lvl in an.findall(W + "lvl"):
+            il = int(lvl.get(W + "ilvl", "0"))
+            fmt = lvl.find(W + "numFmt")
+            txt = lvl.find(W + "lvlText")
+            st = lvl.find(W + "start")
+            lv[il] = (fmt.get(W + "val") if fmt is not None else "decimal",
+                      txt.get(W + "val") if txt is not None else f"%{il + 1}.",
+                      int(st.get(W + "val")) if st is not None else 1)
+        abstract[aid] = lv
     out = {}
-    if os.path.isfile(p):
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    rec = json.loads(line)
-                    out[rec["path"]] = rec
+    for num in root.findall(W + "num"):
+        nid = num.get(W + "numId")
+        a = num.find(W + "abstractNumId")
+        if a is not None and a.get(W + "val") in abstract:
+            out[nid] = abstract[a.get(W + "val")]
     return out
 
 
-def _save_index(records: dict[str, dict]) -> None:
-    os.makedirs(_kb_dir(), exist_ok=True)
-    p = os.path.join(_kb_dir(), "index.jsonl")
-    with open(p, "w", encoding="utf-8") as f:
-        for k in sorted(records):
-            f.write(json.dumps(records[k], ensure_ascii=False) + "\n")
-
-
-def _walk_files(targets: list[str]) -> tuple[list[str], int]:
-    files = []
-    hidden_skipped = 0
-    skip_dirs = {".git", ".kb", ".home", ".dsh", "__pycache__"}
-    for t in targets:
-        rel = _guard(t)
-        if os.path.isfile(rel):
-            files.append(rel)
-        elif os.path.isdir(rel):
-            for root, dirs, fnames in os.walk(rel):
-                kept_dirs = []
-                for d in sorted(dirs):
-                    if d in skip_dirs or d.startswith("."):
-                        if d.startswith(".") and d not in skip_dirs:
-                            hidden_skipped += 1
-                    else:
-                        kept_dirs.append(d)
-                dirs[:] = kept_dirs
-                for fn in sorted(fnames):
-                    if fn.startswith("."):
-                        hidden_skipped += 1
-                    else:
-                        p = os.path.normpath(os.path.join(root, fn))
-                        files.append(p)
-    return sorted(set(files)), hidden_skipped
-
-
-def cmd_status(_args):
-    if _is_maintain():
-        mode = "养库（存在 knowledge/ 索引或 sources.json，请先读 references/maintain.md）"
-    else:
-        mode = "直检（无 knowledge/ 索引，用于一次性整理/检索/批注/只读体检）"
-    parsers = [n for n in ("pdftotext",) if shutil.which(n)]
-    has_up = bool(shutil.which("uniparser"))
-    if parsers:
-        parser_desc = ", ".join(parsers) + ("；另检测到 uniparser（默认关闭，需用户明确同意后按需上传）" if has_up else "")
-    else:
-        parser_desc = "仅 Python 标准库（提示：无外部 PDF 工具，复杂学术 PDF 解析受限" + ("；检测到 uniparser 可选，默认关闭，需用户同意上传" if has_up else "") + "）"
-    lines = [
-        f"范围: {_cwd()}（上级目录不在范围内，请勿执行 ls .. 或访问工作区外路径）",
-        f"模式: {mode}",
-        f"可用解析器: {parser_desc}",
-        f"缓存目录: ./{_kb_dir()}",
-    ]
-    if os.path.isfile(SOURCES_FILE):
-        srcs = json.load(open(SOURCES_FILE, "r", encoding="utf-8"))
-        cur = sum(1 for s in srcs if s.get("status") == "current")
-        lines.append(f"已登记资料: 共 {len(srcs)} 条（current={cur}，superseded={len(srcs)-cur}）")
-    lines.append("工作区目录（2 层摘要）:")
-    skip = {".git", ".home", ".dsh", "__pycache__"}
-    for entry in sorted(os.listdir("."))[:20]:
-        if entry in skip:
+def _docx_style_numpr(zf: zipfile.ZipFile, names: set) -> dict:
+    if "word/styles.xml" not in names:
+        return {}
+    root = ET.fromstring(zf.read("word/styles.xml"))
+    out = {}
+    for st in root.findall(W + "style"):
+        np_ = st.find(f"{W}pPr/{W}numPr")
+        if np_ is None:
             continue
-        if os.path.isdir(entry):
-            subs = [x for x in sorted(os.listdir(entry)) if not x.startswith(".")]
-            preview = ", ".join(subs[:8]) + (f" ...(+{len(subs)-8})" if len(subs) > 8 else "")
-            lines.append(f"  ./{entry}/ ({len(subs)} 项): {preview}")
+        nid = np_.find(W + "numId")
+        il = np_.find(W + "ilvl")
+        if nid is not None:
+            out[st.get(W + "styleId")] = (nid.get(W + "val"), int(il.get(W + "val")) if il is not None else 0)
+    return out
+
+
+def _docx_runs(el, out: list, state: dict, ins: bool = False) -> None:
+    for ch in el:
+        tag = ch.tag
+        if tag == W + "ins":
+            state["rev"] = True
+            _docx_runs(ch, out, state, True)
+        elif tag == W + "del":
+            state["rev"] = True
+            t = "".join(x.text for x in ch.iter(W + "delText") if x.text)
+            if t:
+                out.append(f"[-删改:{t}]")
+        elif tag == W + "t":
+            if ch.text:
+                out.append(f"[+修订:{ch.text}]" if ins else ch.text)
+        elif tag == W + "tab":
+            out.append("\t")
+        elif tag in (W + "br", W + "cr"):
+            out.append("\n")
+        elif tag in (W + "footnoteReference", W + "endnoteReference"):
+            out.append(f"[注{ch.get(W + 'id')}]")
         else:
-            lines.append(f"  ./{entry}")
-    print("\n".join(lines[:30]))
+            _docx_runs(ch, out, state, ins)
 
 
-def cmd_probe(args):
-    files, hidden_skipped = _walk_files(args.paths)
-    if not files:
-        print(f"未找到有效文件（另跳过 {hidden_skipped} 个隐藏项）。" if hidden_skipped else "未找到文件。")
-        return
-    # 超大目录保护：超过 100 个文件默认仅元数据扫描，避免超时
-    do_extract = (len(files) <= 100) or args.force_extract
-    idx = _load_index()
-    counts = defaultdict(int)
-    by_hash = defaultdict(list)
-    non_ok, ok_list, unext_list = [], [], []
-    parser_mode = getattr(args, "parser", "auto")
-    for fp in files:
-        prev = idx.get(fp)
-        # 若使用 uniparser 且同指纹已由 uniparser 缓存过，直接复用避免重复上传
-        if parser_mode == "uniparser" and prev and prev.get("extractor") == "uniparser" and prev.get("status") == "ok":
-            cpath = os.path.join(_kb_dir(), "cache", f"{prev['sha256'][:16]}.txt")
-            if os.path.isfile(cpath) and _sha256(fp) == prev["sha256"]:
-                rec = prev
+def _docx_text(path: str) -> tuple[str, bool]:
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        root = ET.fromstring(zf.read("word/document.xml"))
+        numbering = _docx_numbering(zf, names)
+        style_num = _docx_style_numpr(zf, names)
+        notes = []
+        for part, label in (("word/footnotes.xml", "脚注"), ("word/endnotes.xml", "尾注")):
+            if part in names:
+                nroot = ET.fromstring(zf.read(part))
+                for fn in nroot:
+                    fid = fn.get(W + "id")
+                    if fid is None or int(fid) <= 0 or fn.get(W + "type") in ("separator", "continuationSeparator"):
+                        continue
+                    t = "".join(x.text for x in fn.iter(W + "t") if x.text).strip()
+                    if t:
+                        notes.append(f"[{label}{fid}] {t}")
+    state = {"rev": False}
+    counters: dict = {}
+    lines: list[str] = []
+
+    def para(p) -> str:
+        prefix = ""
+        ppr = p.find(W + "pPr")
+        nid, il = None, 0
+        if ppr is not None:
+            np_ = ppr.find(W + "numPr")
+            if np_ is not None:
+                n = np_.find(W + "numId")
+                lv = np_.find(W + "ilvl")
+                nid = n.get(W + "val") if n is not None else None
+                il = int(lv.get(W + "val")) if lv is not None else 0
             else:
-                rec = _probe_one(fp, extract=do_extract, parser=parser_mode)
+                ps = ppr.find(W + "pStyle")
+                if ps is not None and ps.get(W + "val") in style_num:
+                    nid, il = style_num[ps.get(W + "val")]
+        if nid and nid != "0" and nid in numbering:
+            levels = numbering[nid]
+            c = counters.setdefault(nid, {})
+            start = levels.get(il, ("decimal", "", 1))[2]
+            c[il] = c.get(il, start - 1) + 1
+            for deeper in [k for k in c if k > il]:
+                del c[deeper]
+            fmt, lvl_text, _ = levels.get(il, ("decimal", f"%{il + 1}.", 1))
+
+            def sub(m):
+                k = int(m.group(1)) - 1
+                f2 = levels.get(k, ("decimal", "", 1))[0]
+                return _num_fmt(c.get(k, levels.get(k, ("", "", 1))[2]), f2)
+            prefix = re.sub(r"%(\d)", sub, lvl_text)
+            if prefix:
+                prefix += " "
+        out: list[str] = []
+        _docx_runs(p, out, state)
+        return (prefix + "".join(out)).strip()
+
+    def cell_text(tc) -> str:
+        parts = []
+        for el in tc.iter():
+            if el.tag == W + "p":
+                t = []
+                _docx_runs(el, t, state)
+                s = "".join(t).strip()
+                if s:
+                    parts.append(s)
+        return " ".join(parts)
+
+    def block(el) -> None:
+        for ch in el:
+            if ch.tag == W + "p":
+                t = para(ch)
+                if t:
+                    lines.append(t)
+            elif ch.tag == W + "tbl":
+                for tr in ch.findall(W + "tr"):
+                    cells = [cell_text(tc) for tc in tr.findall(W + "tc")]
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+            elif ch.tag == W + "sdt":
+                content = ch.find(W + "sdtContent")
+                if content is not None:
+                    block(content)
+
+    body = root.find(W + "body")
+    if body is not None:
+        block(body)
+    if notes:
+        lines.append("")
+        lines.extend(notes)
+    return "\n".join(lines), state["rev"]
+
+
+# ----------------------------------------------------------------------------- PPT / Excel
+
+def _rels(zf: zipfile.ZipFile, path: str) -> dict:
+    try:
+        root = ET.fromstring(zf.read(path))
+    except KeyError:
+        return {}
+    return {r.get("Id"): (r.get("Target"), r.get("Type", "")) for r in root}
+
+
+def _resolve(base_dir: str, target: str) -> str:
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return os.path.normpath(os.path.join(base_dir, target)).replace(os.sep, "/")
+
+
+def _pptx_text(path: str) -> tuple[str, int]:
+    out = []
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        pres = ET.fromstring(zf.read("ppt/presentation.xml"))
+        rels = _rels(zf, "ppt/_rels/presentation.xml.rels")
+        order = []
+        for sid in pres.iter():
+            if sid.tag.endswith("}sldId"):
+                rid = sid.get(R_NS + "id")
+                if rid in rels:
+                    order.append(_resolve("ppt", rels[rid][0]))
+        if not order:
+            order = sorted((n for n in names if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
+                           key=lambda x: int(re.search(r"(\d+)\.xml$", x).group(1)))
+        for i, sf in enumerate(order, 1):
+            if sf not in names:
+                continue
+            root = ET.fromstring(zf.read(sf))
+            texts = [el.text.strip() for el in root.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
+            body = "\n".join(texts)
+            srels = _rels(zf, f"{os.path.dirname(sf)}/_rels/{os.path.basename(sf)}.rels")
+            for tgt, typ in srels.values():
+                if typ.endswith("/notesSlide"):
+                    np_ = _resolve(os.path.dirname(sf), tgt)
+                    if np_ in names:
+                        nroot = ET.fromstring(zf.read(np_))
+                        notes = [el.text.strip() for el in nroot.iter()
+                                 if el.tag.endswith("}t") and el.text and el.text.strip() and not el.text.strip().isdigit()]
+                        if notes:
+                            body += "\n[备注] " + " ".join(notes)
+            out.append(f"[第 {i} 页]\n{body}".strip())
+    return "\f".join(out), max(1, len(out))
+
+
+def _col_index(ref: str) -> int:
+    m = re.match(r"([A-Z]+)", ref or "")
+    if not m:
+        return -1
+    n = 0
+    for ch in m.group(1):
+        n = n * 26 + (ord(ch) - 64)
+    return n - 1
+
+
+def _is_date_format(code: str) -> bool:
+    clean = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", code or "").lower()
+    return bool(re.search(r"[dy]|h|m.*s", clean))
+
+
+def _xlsx_text(path: str, max_rows: int = 200000) -> tuple[str, int]:
+    out = []
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for si in ET.fromstring(zf.read("xl/sharedStrings.xml")):
+                if si.tag.endswith("}si"):
+                    shared.append("".join(t.text for t in si.iter() if t.tag.endswith("}t") and t.text))
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        date1904 = any(el.tag.endswith("}workbookPr") and el.get("date1904") in ("1", "true") for el in wb.iter())
+        rels = _rels(zf, "xl/_rels/workbook.xml.rels")
+        sheets = []
+        for sh in wb.iter():
+            if sh.tag.endswith("}sheet"):
+                rid = sh.get(R_NS + "id")
+                tgt = rels.get(rid, (None,))[0]
+                sheets.append((sh.get("name"), _resolve("xl", tgt) if tgt else None))
+        date_styles = set()
+        if "xl/styles.xml" in names:
+            st = ET.fromstring(zf.read("xl/styles.xml"))
+            custom = {}
+            for nf in st.iter():
+                if nf.tag.endswith("}numFmt"):
+                    custom[int(nf.get("numFmtId"))] = nf.get("formatCode", "")
+            xfs = next((el for el in st if el.tag.endswith("}cellXfs")), None)
+            if xfs is not None:
+                for i, xf in enumerate(x for x in xfs if x.tag.endswith("}xf")):
+                    fid = int(xf.get("numFmtId", "0"))
+                    if 14 <= fid <= 22 or 45 <= fid <= 47 or (fid in custom and _is_date_format(custom[fid])):
+                        date_styles.add(i)
+        base = date(1904, 1, 1) if date1904 else date(1899, 12, 30)
+        for name, sp in sheets:
+            if not sp or sp not in names:
+                continue
+            root = ET.fromstring(zf.read(sp))
+            rows, total, max_c = [], 0, 0
+            for row in root.iter():
+                if not row.tag.endswith("}row"):
+                    continue
+                cells: dict[int, str] = {}
+                for k, c in enumerate(ch for ch in row if ch.tag.endswith("}c")):
+                    idx = _col_index(c.get("r")) if c.get("r") else k
+                    t = c.get("t", "")
+                    val = ""
+                    if t == "inlineStr":
+                        val = "".join(x.text for x in c.iter() if x.tag.endswith("}t") and x.text)
+                    else:
+                        v = next((x for x in c if x.tag.endswith("}v")), None)
+                        if v is not None and v.text is not None:
+                            raw = v.text
+                            if t == "s":
+                                try:
+                                    val = shared[int(raw)]
+                                except (ValueError, IndexError):
+                                    val = raw
+                            elif t == "b":
+                                val = "TRUE" if raw == "1" else "FALSE"
+                            elif t in ("str", "e"):
+                                val = raw
+                            else:
+                                val = raw
+                                if c.get("s") and int(c.get("s")) in date_styles:
+                                    try:
+                                        f = float(raw)
+                                        d = datetime.combine(base, datetime.min.time()) + timedelta(days=f)
+                                        val = d.date().isoformat() if f == int(f) else d.isoformat(sep=" ", timespec="minutes")
+                                    except ValueError:
+                                        pass
+                    val = val.strip()
+                    if val:
+                        cells[idx] = val
+                if not cells:
+                    continue
+                total += 1
+                width = max(cells) + 1
+                max_c = max(max_c, width)
+                if len(rows) < max_rows:
+                    rows.append(" | ".join(cells.get(i, "") for i in range(width)))
+            note = f"，只缓存了前 {max_rows} 行" if total > max_rows else ""
+            out.append(f"[工作表：{name}]（有内容的行 {total} 行，最多 {max_c} 列{note}；空单元格保留为空位）\n" + "\n".join(rows))
+    return "\f".join(out), max(1, len(out))
+
+
+# ----------------------------------------------------------------------------- 体检与索引
+
+def _cache_paths(sha: str) -> tuple[str, str]:
+    d = os.path.join(_kb_dir(), "cache")
+    return os.path.join(d, f"{sha[:16]}.txt"), os.path.join(d, f"{sha[:16]}.meta.json")
+
+
+def _write_cache(sha: str, text: str, meta: dict) -> None:
+    tp, mp = _cache_paths(sha)
+    os.makedirs(os.path.dirname(tp), exist_ok=True)
+    with open(tp, "w", encoding="utf-8") as f:
+        f.write(text)
+    with open(mp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+
+
+def _read_cache(sha: str) -> tuple[str | None, dict]:
+    tp, mp = _cache_paths(sha)
+    if os.path.isfile(tp) and os.path.isfile(mp):
+        try:
+            return open(tp, encoding="utf-8").read(), json.load(open(mp, encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    return None, {}
+
+
+def _probe_one(rel: str, extract: bool = True) -> dict:
+    ext = os.path.splitext(rel)[1].lower()
+    rec = {"path": rel, "sha256": None, "size": 0, "mtime_ns": 0, "real_type": "unknown", "status": "ok",
+           "reason": None, "encoding": None, "extractor": None, "pages": 1, "chars": 0, "has_revisions": False,
+           "preview": "", "original_ok": False}
+    try:
+        st = os.stat(rel)
+        rec["size"], rec["mtime_ns"], rec["ctime_ns"] = st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except FileNotFoundError:
+        raise Missing(rel)
+    except OSError as exc:
+        rec.update(status="unreadable", reason=str(exc))
+        return rec
+    if os.path.basename(rel) in JUNK_FILES or os.path.basename(rel).startswith("~$"):
+        rec.update(status="junk", reason="系统或编辑器生成的杂项文件（不是资料）")
+        return rec
+    if rec["size"] == 0:
+        rec.update(status="empty", reason="0 字节空文件")
+        return rec
+    try:
+        with open(rel, "rb") as f:
+            head = f.read(2048)
+            f.seek(max(0, rec["size"] - 2048))
+            tail = f.read(2048)
+        rec["sha256"] = _sha256(rel)
+    except PermissionError:
+        rec.update(status="unreadable", reason="没有读取权限")
+        return rec
+    except OSError as exc:
+        rec.update(status="unreadable", reason=str(exc))
+        return rec
+    rtype = _detect_real_type(rel, head)
+    rec["real_type"] = rtype
+    if ext == ".pdf" or rtype == "pdf":
+        if rtype != "pdf":
+            rec.update(status="corrupt", reason=f"扩展名是 .pdf，实际是 {rtype}")
+            return rec
+        if b"%%EOF" not in tail:
+            rec.update(status="corrupt", reason="PDF 被截断（缺少文件结尾）")
+            return rec
+    elif ext in (".docx", ".xlsx", ".pptx") or rtype in ("docx", "xlsx", "pptx", "zip"):
+        try:
+            with zipfile.ZipFile(rel) as zf:
+                bad = zf.testzip()
+            if bad is not None:
+                rec.update(status="corrupt", reason=f"压缩包内文件损坏：{bad}")
+                return rec
+        except Exception:
+            rec.update(status="corrupt", reason="Office 文件或压缩包结构损坏")
+            return rec
+    if rtype == "ole":
+        rec.update(status="unsupported", reason="旧版 Office 二进制格式（.doc/.xls/.ppt），请另存为 .docx/.xlsx/.pptx", original_ok=True)
+        return rec
+    if rtype in ("image", "binary", "zip"):
+        rec.update(status="unsupported", reason=f"非文本原件（{rtype}），可按原件登记保留", original_ok=True)
+        return rec
+    if not extract:
+        rec.update(status="unextracted", reason="大目录先只做文件体检，检索或读取时再抽取正文")
+        return rec
+
+    cached, meta = _read_cache(rec["sha256"])
+    if cached is not None and meta.get("status") == "ok":
+        rec.update(extractor=meta.get("extractor"), pages=meta.get("pages", 1), encoding=meta.get("encoding"),
+                   has_revisions=meta.get("has_revisions", False), chars=len(cached),
+                   preview=re.sub(r"\s+", " ", cached).strip()[:160])
+        return rec
+
+    text, pages = "", 1
+    try:
+        if rtype == "pdf":
+            text, pages, err = _pdf_text(rel)
+            rec["extractor"] = "pdftotext"
+            if text is None:
+                rec.update(status="unreadable", reason=err)
+                return rec
+            eff = len(re.sub(r"\s+", "", text))
+            if eff == 0 or (pages >= 2 and eff / pages < 30):
+                rec.update(status="no_text", reason="几乎没有文字层，可能是扫描件或图片 PDF（需要 OCR，可选 Uni-Parser）",
+                           pages=pages)
+                return rec
+        elif rtype == "docx":
+            text, rec["has_revisions"] = _docx_text(rel)
+            rec["extractor"] = "docx-xml"
+        elif rtype == "pptx":
+            text, pages = _pptx_text(rel)
+            rec["extractor"] = "pptx-xml"
+        elif rtype == "xlsx":
+            text, pages = _xlsx_text(rel)
+            rec["extractor"] = "xlsx-xml"
         else:
-            rec = _probe_one(fp, extract=do_extract, parser=parser_mode)
-        idx[fp] = rec
-        counts[rec["status"]] += 1
-        # 精确重复检测前置到哈希阶段，不依赖正文提取是否成功
-        if rec.get("sha256"):
-            by_hash[rec["sha256"]].append(fp)
-        if rec["status"] == "ok":
-            ok_list.append(rec)
-        elif rec["status"] == "unextracted":
-            unext_list.append(rec)
-        else:
-            non_ok.append(rec)
-    _save_index(idx)
-
-    dups = [paths for paths in by_hash.values() if len(paths) > 1]
-    hid_note = f"，另跳过 {hidden_skipped} 个隐藏项" if hidden_skipped else ""
-    print(f"扫描 {len(files)} 文件{hid_note}（extract={do_extract}）| 状态: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-    if non_ok:
-        print("非 ok 文件（绝不入正式库）:")
-        for r in non_ok[:20]:
-            print(f"  - ./{r['path']} [{r['status']}] reason={r['reason']} size={r['size']}")
-    if unext_list:
-        print(f"未抽取正文（大目录延迟抽取，不视为已通过正文体检）: {len(unext_list)} 文件，检索/读取时按需抽取并写回真实状态。")
-    if dups:
-        print(f"精确重复组 ({len(dups)}):")
-        for grp in dups[:10]:
-            print("  - " + " == ".join(f"./{p}" for p in grp))
-    preview_src = ok_list if ok_list else unext_list
-    if preview_src:
-        lbl = "有效文件预览" if ok_list else "待抽取文件预览"
-        print(f"{lbl}（显示前 {min(len(preview_src), 20)}/{len(preview_src)}，完整索引见 ./{_kb_dir()}/index.jsonl）:")
-        for r in preview_src[:20]:
-            rev = " [含修订]" if r.get("has_revisions") else ""
-            enc = f" enc={r['encoding']}" if r.get("encoding") else ""
-            print(f"  - ./{r['path']} ({r['real_type']}{enc}, p={r['pages']}, {r['lang']}{rev}) | {r['preview'][:90]}")
-
-    # 可选目录树认证（合并原 certify）
-    if args.certify_out or args.compare:
-        file_map = {r["path"]: r["sha256"] for r in ok_list if r.get("sha256")}
-        h = hashlib.sha256()
-        for k in sorted(file_map):
-            h.update(f"{k}:{file_map[k]}\n".encode("utf-8"))
-        cert = {"generated_at": _now(), "file_count": len(file_map), "tree_sha256": h.hexdigest(), "files": file_map}
-        if args.compare:
-            prev = json.load(open(_guard(args.compare), "r", encoding="utf-8"))
-            pf = prev.get("files", {})
-            added = sorted(set(file_map) - set(pf))
-            removed = sorted(set(pf) - set(file_map))
-            mod = sorted(k for k in set(file_map) & set(pf) if file_map[k] != pf[k])
-            same = cert["tree_sha256"] == prev.get("tree_sha256")
-            cert["comparison"] = {"certified_idempotent": same, "added": added, "removed": removed, "modified": mod}
-            print(f"幂等认证: {'PASS (完全一致)' if same else 'DIFF'} | tree={cert['tree_sha256'][:12]} | +{len(added)} -{len(removed)} ~{len(mod)}")
-        else:
-            print(f"目录树指纹: tree={cert['tree_sha256'][:12]} ({len(file_map)} 文件)")
-        if args.certify_out:
-            outp = _guard(args.certify_out)
-            os.makedirs(os.path.dirname(os.path.abspath(outp)), exist_ok=True)
-            json.dump(cert, open(outp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            print(f"证书已写入: ./{outp}")
+            raw = open(rel, "rb").read()
+            text, enc, trusted = _decode_text(raw)
+            rec["encoding"], rec["extractor"] = enc, "text"
+            if not trusted:
+                rec.update(status="garbled", reason=f"无法确定文本编码（最接近 {enc}），请确认文件编码")
+                return rec
+    except Exception as exc:  # 解析异常 = 文件结构异常
+        rec.update(status="corrupt", reason=f"解析失败：{exc.__class__.__name__}")
+        return rec
+    gr = _garble_ratio(text)
+    if gr > 0.05:
+        rec.update(status="garbled", reason=f"抽出的文字乱码比例 {gr:.0%}")
+        return rec
+    rec.update(pages=pages, chars=len(text), preview=re.sub(r"\s+", " ", text).strip()[:160])
+    _write_cache(rec["sha256"], text, {"status": "ok", "extractor": rec["extractor"], "pages": pages,
+                                       "encoding": rec["encoding"], "has_revisions": rec["has_revisions"]})
+    return rec
 
 
-def _get_cached_text(rel: str, idx: dict | None = None) -> tuple[str, dict, bool]:
-    """返回 (text, rec, idx_dirty)。复用外部传入的 idx 避免 O(N^2) 重复读索引，且把失败状态写回避免重复抽取。"""
-    own_idx = idx is None
-    if own_idx:
-        idx = _load_index()
+def _index_path() -> str:
+    return os.path.join(_kb_dir(), "index.jsonl")
+
+
+def _load_index() -> dict:
+    out = {}
+    p = _index_path()
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        r = json.loads(line)
+                        out[r["path"]] = r
+                    except ValueError:
+                        continue
+    return out
+
+
+def _save_index(idx: dict) -> None:
+    os.makedirs(_kb_dir(), exist_ok=True)
+    with open(_index_path(), "w", encoding="utf-8") as f:
+        for k in sorted(idx):
+            f.write(json.dumps(idx[k], ensure_ascii=False) + "\n")
+
+
+def _get_text(rel: str, idx: dict, verify: bool = False) -> tuple[str, dict, bool]:
+    """以原文为准：大小、修改时间或状态变更时间变了就重新体检；verify=True 时再比对内容指纹
+    （quote/read 用，单个文件开销很小）。文件不在了就从索引里移除。"""
     dirty = False
+    try:
+        st = os.stat(rel)
+    except FileNotFoundError:
+        if idx.pop(rel, None) is not None:
+            dirty = True
+        raise Missing(rel)
     rec = idx.get(rel)
-    if not rec or rec.get("status") == "unextracted":
+    fresh = (rec is not None and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns
+             and rec.get("ctime_ns") == st.st_ctime_ns)
+    if fresh and verify and rec.get("sha256") and _sha256(rel) != rec["sha256"]:
+        fresh = False
+    if fresh and str(rec.get("reason") or "").startswith("no_pdf_parser") and shutil.which("pdftotext"):
+        fresh = False  # 当时没有 PDF 解析器，现在有了
+    if not fresh or rec.get("status") == "unextracted":
         rec = _probe_one(rel, extract=True)
         idx[rel] = rec
         dirty = True
     if rec.get("status") != "ok":
-        if own_idx and dirty:
-            _save_index(idx)
-        raise RuntimeError(f"{rec['status']}: {rec.get('reason')}")
-    cpath = os.path.join(_kb_dir(), "cache", f"{rec['sha256'][:16]}.txt")
-    if not os.path.isfile(cpath):
+        raise NotReadable(rec)
+    text, _ = _read_cache(rec["sha256"])
+    if text is None:
         rec = _probe_one(rel, extract=True)
         idx[rel] = rec
         dirty = True
         if rec.get("status") != "ok":
-            if own_idx:
-                _save_index(idx)
-            raise RuntimeError(f"{rec['status']}: {rec.get('reason')}")
-        cpath = os.path.join(_kb_dir(), "cache", f"{rec['sha256'][:16]}.txt")
-    if own_idx and dirty:
-        _save_index(idx)
-    return open(cpath, "r", encoding="utf-8").read(), rec, dirty
+            raise NotReadable(rec)
+        text, _ = _read_cache(rec["sha256"])
+    return text or "", rec, dirty
 
 
-def _norm(s: str) -> str:
+# ----------------------------------------------------------------------------- 命令
+
+def cmd_status(args):
+    if args.path:
+        rel = _guard(args.path)
+        files, skipped = _walk_files([rel])
+        by_dir = defaultdict(int)
+        for f in files:
+            by_dir[os.path.dirname(f) or "."] += 1
+        print(f"./{rel}：共 {len(files)} 个文件{_skip_note(skipped)}")
+        for d in sorted(by_dir)[:40]:
+            print(f"  ./{d}/  {by_dir[d]} 个文件")
+        if len(by_dir) > 40:
+            print(f"  …另有 {len(by_dir) - 40} 个目录")
+        return
+    mode = "养库（有 knowledge/sources.json，先读 references/maintain.md）" if _is_maintain() else "直检（一次性整理、检索、问答、只读体检）"
+    hint = ""
+    if not _is_maintain() and os.path.isfile(os.path.join("knowledge", "index.md")):
+        hint = "（检测到 knowledge/index.md 但没有 sources.json：若这是本 Skill 建的库，按 maintain.md 登记后进入养库模式；否则当作普通资料）"
+    pdf = "pdftotext 可用" if shutil.which("pdftotext") else "本机没有 pdftotext：读不了 PDF 正文。可让用户安装 poppler（含 pdftotext），或经同意后用 Uni-Parser"
+    up = "已配置，可选，默认关闭（0.05 元/页，需用户同意）" if (shutil.which("uniparser") or os.environ.get("UNIPARSER_API_KEY")) else "未配置"
+    lines = [
+        f"范围：{_cwd()}（只在此目录内读写；上级目录不在范围内）",
+        f"模式：{mode}{hint}",
+        "可读格式：文本（UTF-8/16、GB18030、Big5、Shift-JIS）、Word、PPT、Excel；旧版 .doc/.xls/.ppt 需另存为新格式",
+        f"PDF：{pdf}",
+        f"Uni-Parser：{up}",
+        f"派生数据：./{_kb_dir()}（缓存、索引、快照、日志）",
+        f"运行命令：{os.path.basename(sys.executable)} 可用；Windows 用 python 或 py -3，macOS/Linux 用 python3",
+    ]
+    if _is_maintain():
+        try:
+            srcs = json.load(open(SOURCES_FILE, encoding="utf-8"))
+            cur = sum(1 for s in srcs if s.get("status") == "current")
+            lines.append(f"已登记资料：{len(srcs)} 条（现行 {cur}，已取代 {len(srcs) - cur}）")
+        except (OSError, ValueError):
+            lines.append("已登记资料：sources.json 读不出，请检查")
+    lines.append("工作区（2 层摘要；看子目录用 kb status <子目录>）：")
+    entries = [e for e in sorted(os.listdir(".")) if e not in TOOL_DIRS]
+    for e in entries[:20]:
+        if os.path.isdir(e):
+            subs = [x for x in sorted(os.listdir(e)) if x not in TOOL_DIRS]
+            pre = "、".join(subs[:8]) + (f" …（+{len(subs) - 8}）" if len(subs) > 8 else "")
+            lines.append(f"  ./{e}/（{len(subs)} 项）：{pre}")
+        else:
+            lines.append(f"  ./{e}")
+    if len(entries) > 20:
+        lines.append(f"  …另有 {len(entries) - 20} 项")
+    print("\n".join(lines))
+
+
+def cmd_probe(args):
+    files, skipped = _walk_files(args.paths)
+    if not files:
+        print("没有找到文件" + _skip_note(skipped) + "。")
+        return
+    extract = len(files) <= LARGE_DIR or args.force_extract
+    idx = _load_index()
+    counts = defaultdict(int)
+    by_hash = defaultdict(list)
+    bad, ok, unext = [], [], []
+    for fp in files:
+        try:
+            rec = _probe_one(fp, extract=extract)
+        except Missing:
+            continue
+        idx[fp] = rec
+        counts[rec["status"]] += 1
+        if rec.get("sha256"):
+            by_hash[rec["sha256"]].append(fp)
+        (ok if rec["status"] == "ok" else unext if rec["status"] == "unextracted" else bad).append(rec)
+    _save_index(idx)
+    dups = [sorted(v) for v in by_hash.values() if len(v) > 1]
+    print(f"共 {len(files)} 个文件{_skip_note(skipped)}｜状态："
+          + "，".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    if bad:
+        print("不能作为正文资料的文件（原件保留不动）：")
+        for r in bad[:30]:
+            print(f"  - ./{r['path']} [{r['status']}] {r['reason']}")
+        if len(bad) > 30:
+            print(f"  …另有 {len(bad) - 30} 个，完整清单见 ./{_index_path()}")
+    if unext:
+        print(f"大目录：{len(unext)} 个文件只做了文件体检，正文在检索或读取时再抽取（不代表已通过正文体检）。")
+    if dups:
+        print(f"内容完全相同的重复组（{len(dups)} 组）：")
+        for g in dups[:15]:
+            print("  - " + " == ".join(f"./{p}" for p in g))
+    show = ok or unext
+    if show:
+        print(f"{'可读资料' if ok else '待抽取资料'}（前 {min(20, len(show))}/{len(show)}）：")
+        for r in show[:20]:
+            extra = f" {r['encoding']}" if r.get("encoding") else ""
+            rev = " 含修订" if r.get("has_revisions") else ""
+            pg = "" if r["status"] == "unextracted" else f"，{r['pages']} 页"
+            print(f"  - ./{r['path']}（{r['real_type']}{extra}{pg}{rev}）{r['preview'][:80]}")
+    if args.certify_out or args.compare:
+        fmap = {r["path"]: r["sha256"] for r in ok + unext + bad if r.get("sha256")}
+        h = hashlib.sha256()
+        for k in sorted(fmap):
+            h.update(f"{k}:{fmap[k]}\n".encode("utf-8"))
+        cert = {"generated_at": _now(), "file_count": len(fmap), "tree_sha256": h.hexdigest(), "files": fmap}
+        if args.compare:
+            prev = json.load(open(_guard(args.compare), encoding="utf-8"))
+            pf = prev.get("files", {})
+            added = sorted(set(fmap) - set(pf))
+            removed = sorted(set(pf) - set(fmap))
+            mod = sorted(k for k in set(fmap) & set(pf) if fmap[k] != pf[k])
+            same = cert["tree_sha256"] == prev.get("tree_sha256")
+            cert["comparison"] = {"identical": same, "added": added, "removed": removed, "modified": mod}
+            print(f"重跑一致性：{'完全一致' if same else '有差异'}｜新增 {len(added)}，缺少 {len(removed)}，改动 {len(mod)}")
+        else:
+            print(f"目录指纹：{cert['tree_sha256'][:12]}（{len(fmap)} 个文件）")
+        if args.certify_out:
+            outp = _guard(args.certify_out)
+            if os.path.exists(outp):
+                try:
+                    is_cert = "tree_sha256" in json.load(open(outp, encoding="utf-8"))
+                except Exception:
+                    is_cert = False
+                if not is_cert:
+                    print(f"[拦截] ./{outp} 已存在且不是本工具的证书，不覆盖。换一个文件名（建议放在 ./{_kb_dir()}/ 下）。", file=sys.stderr)
+                    sys.exit(2)
+            os.makedirs(os.path.dirname(os.path.abspath(outp)), exist_ok=True)
+            json.dump(cert, open(outp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            print(f"证书已写入：./{outp}")
+
+
+def _snorm(s: str) -> str:
     s = unicodedata.normalize("NFKC", s)
-    # 去行末断词连字符、统一各类连字符/减号与常见科研希腊符号
-    s = re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z])", r"\1\2", s)
-    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
-    s = s.replace("µ", "u").replace("μ", "u").replace("α", "alpha").replace("β", "beta").replace("γ", "gamma")
-    return re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"[‐-―−]", "-", s)
+    s = re.sub(r"[µμ](?=[A-Za-z])", "u", s)
+    return s.lower()
 
 
 def cmd_grep(args):
-    # --quote 模式：引文逐字与近似核验
-    if args.quote:
-        rel = _guard(args.quote)
-        text, rec, _ = _get_cached_text(rel)
-        if args.expect_sha and not rec["sha256"].startswith(args.expect_sha):
-            print(json.dumps({"path": rel, "status": "file_changed", "current_sha": rec["sha256"][:8]}, ensure_ascii=False))
-            sys.exit(2)
-        q = " ".join(args.terms)
-        if q in text:
-            i = text.find(q)
-            print(json.dumps({"path": rel, "status": "verified", "snippet": text[max(0, i-40):i+len(q)+40]}, ensure_ascii=False))
-            return
-        nt, nq = _norm(text), _norm(q)
-        if nq.lower() in nt.lower():
-            i = nt.lower().find(nq.lower())
-            print(json.dumps({"path": rel, "status": "verified_normalized", "snippet": nt[max(0, i-40):i+len(nq)+40]}, ensure_ascii=False))
-            return
-        # 最接近原文窗口
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        best_r, best_ln = 0.0, ""
-        for ln in lines:
-            r = difflib.SequenceMatcher(None, nq.lower(), _norm(ln).lower()).ratio()
-            if r > best_r:
-                best_r, best_ln = r, ln
-        low_qual = (rec.get("extractor") == "stdlib-fallback") or (rec.get("garble_ratio", 0.0) > 0.02)
-        if low_qual:
-            print(json.dumps({"path": rel, "status": "inconclusive", "reason": "low_extraction_quality", "closest_ratio": round(best_r, 3), "closest": best_ln[:200]}, ensure_ascii=False))
-        else:
-            print(json.dumps({"path": rel, "status": "mismatch", "closest_ratio": round(best_r, 3), "closest": best_ln[:200]}, ensure_ascii=False))
-        return
-
     idx = _load_index()
-    targets = _walk_files([args.in_path])[0] if args.in_path else list(idx.keys())
+    scope = _guard(args.in_path or ".")
+    targets, skipped = _walk_files([scope])
     if not targets:
-        print("尚无缓存索引，请先运行 kb probe <目录> 或指定 --in <目录>。")
+        print("范围内没有文件" + _skip_note(skipped) + "。")
         return
-    terms_norm = [(t, unicodedata.normalize("NFKC", t).lower()) for t in args.terms]
-    hits_by_term = {t: 0 for t, _ in terms_norm}
-    doc_results = []
-    any_dirty = False
+    terms = [(t, _snorm(t)) for t in args.terms]
+    hits_by_term = {t: 0 for t, _ in terms}
+    results, unreadable, missing, dirty, searched = [], defaultdict(int), 0, False, 0
     for rel in targets:
         try:
-            text, _, dirty = _get_cached_text(rel, idx)
-            if dirty:
-                any_dirty = True
-        except Exception:
-            any_dirty = True
+            text, _, d = _get_text(rel, idx)
+            dirty |= d
+        except Missing:
+            missing += 1
+            dirty = True
             continue
-        doc_terms = set()
-        doc_hits = 0
-        best_snip = None
-        char_base = 0
-        for pno, page_txt in enumerate(text.split("\f"), 1):
-            line_pos = char_base
-            for lno, raw_line in enumerate(page_txt.splitlines(keepends=True), 1):
-                line = raw_line.rstrip("\r\n")
-                ln_norm = unicodedata.normalize("NFKC", line).lower()
-                matched_pairs = [(t, tn) for t, tn in terms_norm if tn in ln_norm]
-                if matched_pairs:
-                    for t, _ in matched_pairs:
+        except NotReadable as e:
+            dirty = True
+            if e.rec.get("status") not in ("junk",):
+                unreadable[e.rec.get("status")] += 1
+            continue
+        searched += 1
+        doc_terms, doc_hits, first = set(), 0, None
+        offset = 0
+        for pno, page in enumerate(text.split("\f"), 1):
+            lines = page.splitlines(keepends=True)
+            pos = offset
+            for lno, raw in enumerate(lines, 1):
+                line = raw.rstrip("\r\n")
+                ln = _snorm(line)
+                nxt = _snorm(lines[lno].rstrip("\r\n")) if lno < len(lines) else ""
+                for t, tn in terms:
+                    found = tn in ln
+                    if not found and nxt and (" " in tn or (line.rstrip() and _wide(line.rstrip()[-1]))):
+                        tail = ln[-(len(tn) + 5):]
+                        joined = (tail[:-1] + nxt[:len(tn) + 5]) if tail.endswith("-") else (tail + " " + nxt[:len(tn) + 5])
+                        found = tn in re.sub(r"\s+", " ", joined)
+                        if not found and line.rstrip() and _wide(line.rstrip()[-1]):
+                            found = tn in (ln.rstrip() + nxt.lstrip())
+                    if found:
                         hits_by_term[t] += 1
                         doc_terms.add(t)
                         doc_hits += 1
-                    if best_snip is None:
-                        hit_idx = ln_norm.find(matched_pairs[0][1])
-                        if len(line) > 160 and hit_idx >= 0:
-                            s_a = max(0, hit_idx - 50)
-                            s_b = min(len(line), hit_idx + 110)
-                            snip = ("..." if s_a > 0 else "") + line[s_a:s_b] + ("..." if s_b < len(line) else "")
-                            best_snip = f"p.{pno} L.{lno} @{line_pos + s_a}: {snip}"
-                        else:
-                            best_snip = f"p.{pno} L.{lno}: {line.strip()[:140]}"
-                line_pos += len(raw_line)
-            char_base += len(page_txt) + 1
-        if doc_hits > 0:
-            doc_results.append((len(doc_terms), doc_hits, rel, best_snip))
-    if any_dirty:
+                        if first is None:
+                            k = line.lower().find(t.lower())
+                            if k < 0 and ln:
+                                k = ln.find(tn) * len(line) // len(ln)
+                            if len(line) > 160 and k >= 0:
+                                a, b = max(0, k - 50), min(len(line), k + 110)
+                                first = f"p.{pno} L.{lno} @{pos + a}: …{line[a:b]}…"
+                            else:
+                                first = f"p.{pno} L.{lno}: {line.strip()[:150]}"
+                pos += len(raw)
+            offset += len(page) + 1
+        if doc_hits:
+            results.append((len(doc_terms), doc_hits, rel, first))
+    tset = set(targets)
+    for k in [k for k in idx if (scope == "." or k == scope or k.startswith(scope + os.sep)) and k not in tset
+              and not os.path.exists(k)]:
+        idx.pop(k)
+        missing += 1
+        dirty = True
+    if dirty:
         _save_index(idx)
-    doc_results.sort(key=lambda x: (-x[0], -x[1], x[2]))
-    print("词频: " + ", ".join(f"{t}={c}" for t, c in hits_by_term.items()) + f" | 命中文件: {len(doc_results)} 篇（按相关度显示前 {min(len(doc_results), args.max)} 篇）")
-    for n_terms, n_hits, rel, snip in doc_results[:args.max]:
-        print(f"  [{n_terms}词/{n_hits}次] ./{rel} {snip}")
-    if not doc_results:
+    results.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    print("词频：" + "，".join(f"{t}={c}" for t, c in hits_by_term.items())
+          + f" ｜检索了 {searched} 篇，命中 {len(results)} 篇（按相关度列前 {min(len(results), args.max)} 篇）")
+    zero = [t for t, c in hits_by_term.items() if c == 0]
+    if zero:
+        print("零命中：" + "，".join(zero) + "（换同义词、缩写或中英文再试一次；仍无就如实说库里没有）")
+    if unreadable:
+        print(f"另有 {sum(unreadable.values())} 篇读不出正文，未参与检索（"
+              + "，".join(f"{k} {v}" for k, v in unreadable.items()) + "；原因见 kb probe）")
+    if skipped:
+        print("未检索的目录或链接：" + "、".join(f"{k} {v} 个" for k, v in skipped.items()))
+    if missing:
+        print(f"{missing} 个已删除或移走的文件已从索引移除")
+    for n_t, n_h, rel, snip in results[:args.max]:
+        print(f"  [{n_t}词/{n_h}次] ./{rel} {snip}")
+    if not results:
         print("（无命中）")
 
 
-def _decode_pdf_str(raw: bytes) -> str:
-    out, i, n = bytearray(), 0, len(raw)
+def _page_line(text: str, i: int) -> str:
+    page = text.count("\f", 0, i) + 1
+    start = text.rfind("\f", 0, i) + 1
+    line = text.count("\n", start, i) + 1
+    return f"p.{page} L.{line}"
+
+
+def _wide(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x2E80 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF or 0xF900 <= cp <= 0xFAFF or 0xFF00 <= cp <= 0xFFEF
+
+
+def _qnorm_map(s: str) -> tuple[str, list[int]]:
+    """核对用归一（保留大小写）：NFKC、减号统一、µ→u、行尾连字符接回、空白合并。
+    返回 (归一文本, 每个字符对应的原文位置)，用于报告原文页码行号与原句。"""
+    out, pos = [], []
+    i, n = 0, len(s)
+    ws = " \t\r\n\f 　"
     while i < n:
-        if raw[i] == 0x5C and i + 1 < n:
-            nxt = raw[i + 1]
-            mp = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12, ord("("): 40, ord(")"): 41, ord("\\"): 92}
-            if nxt in mp:
-                out.append(mp[nxt]); i += 2
-            elif 48 <= nxt <= 55:
-                m = re.match(rb"[0-7]{1,3}", raw[i+1:i+4])
-                out.append(int(m.group(0), 8) & 0xFF); i += 1 + len(m.group(0))
-            else:
-                out.append(nxt); i += 2
-        else:
-            out.append(raw[i]); i += 1
-    b = bytes(out)
-    if b.startswith(b"\xfe\xff"):
-        return b[2:].decode("utf-16-be", errors="replace")
-    if b.startswith(b"\xff\xfe"):
-        return b[2:].decode("utf-16-le", errors="replace")
-    try:
-        return b.decode("utf-8")
-    except UnicodeDecodeError:
-        return b.decode("latin-1", errors="replace")
-
-
-_PDF_TOK_RE = re.compile(rb"<<|>>|\\.|[()]")
-
-
-def _iter_pdf_dicts(blob: bytes):
-    """按 << >> 嵌套深度切分 PDF 顶层字典（C 级正则扫描，避开 /AP <<...>> 截断且对大 PDF 毫秒级完成）。"""
-    if b"/Subtype" not in blob and b"/Annot" not in blob:
-        return
-    depth, start, in_str = 0, -1, 0
-    for m in _PDF_TOK_RE.finditer(blob):
-        tok = m.group(0)
-        if in_str > 0:
-            if tok == b"(":
-                in_str += 1
-            elif tok == b")":
-                in_str -= 1
-            continue
-        if tok == b"(":
-            if depth > 0:
-                in_str = 1
-        elif tok == b"<<":
-            if depth == 0:
-                start = m.start()
-            depth += 1
-        elif tok == b">>":
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and start >= 0:
-                    if m.end() - start <= 16384:
-                        yield blob[start:m.end()]
-                    start = -1
-
-
-def _extract_pdf_annots(path: str) -> list[dict]:
-    data = open(path, "rb").read()
-    # 先剥离二进制 stream 避免图片/ASCII85流里的伪 "<<" 干扰，再仅对含批注关键字的压缩对象流解压
-    blobs = [re.sub(rb"stream\r?\n.*?endstream", b"stream\nendstream", data, flags=re.S)]
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", data, re.S):
-        raw_s = m.group(1)
-        if len(raw_s) > 2_000_000:
-            continue
-        try:
-            dec = zlib.decompress(raw_s)
-            if b"/Subtype" in dec or b"/Annot" in dec:
-                blobs.append(dec)
-        except Exception:
-            pass
-    annots, seen = [], set()
-    annot_subtypes = {"Text", "Highlight", "FreeText", "Underline", "StrikeOut", "Squiggly", "Ink", "Note", "Caret"}
-    for blob in blobs:
-        for chunk in _iter_pdf_dicts(blob):
-            if b"/Subtype" not in chunk and b"/Annot" not in chunk:
-                continue
-            st = re.search(rb"/Subtype\s*/([A-Za-z0-9]+)", chunk)
-            subtype = st.group(1).decode("ascii") if st else ""
-            if subtype not in annot_subtypes:
-                if not (re.search(rb"/Type\s*/Annot\b", chunk) and subtype == ""):
+        c = s[i]
+        if c == "-" and out and out[-1].isalnum():
+            j = i + 1
+            while j < n and s[j] in " \t\r":
+                j += 1
+            if j < n and s[j] in "\n\f":
+                k = j + 1
+                while k < n and s[k] in ws:
+                    k += 1
+                if k < n and s[k].isalpha() and s[k].islower():
+                    i = k
                     continue
-                subtype = "Annot"
-            def _f(k: bytes) -> str:
-                mp = re.search(k + rb"\s*\(((?:\\.|[^\\()])*)\)", chunk, re.S)
-                if mp:
-                    return _decode_pdf_str(mp.group(1)).strip()
-                mh = re.search(k + rb"\s*<([0-9A-Fa-f\s]+)>", chunk)
-                if mh:
-                    b = bytes.fromhex(re.sub(rb"\s+", b"", mh.group(1)).decode("ascii"))
-                    return b[2:].decode("utf-16-be", errors="replace").strip() if b.startswith(b"\xfe\xff") else b.decode("utf-8", errors="replace").strip()
-                return ""
-            c, a, s = _f(rb"/Contents"), _f(rb"/T"), _f(rb"/Subj")
-            if not c and not s and not a:
-                continue
-            key = (subtype, a, c, s)
-            if key not in seen:
-                seen.add(key)
-                annots.append({"subtype": subtype, "author": a, "subject": s, "contents": c, "page": None})
-    return annots
+        if c in ws:
+            # 中日韩文字之间的换行/空格是排版产生的，不算内容（PDF 里一句话被折行时常见）
+            j = i
+            while j < n and s[j] in ws:
+                j += 1
+            if out and out[-1] != " " and not (j < n and _wide(s[pos[-1]]) and _wide(s[j])):
+                out.append(" ")
+                pos.append(i)
+            i = j
+            continue
+        if c in "µμ" and i + 1 < n and s[i + 1].isascii() and s[i + 1].isalpha():
+            t = "u"
+        elif c in "‘’ʼ":
+            t = "'"
+        elif "‐" <= c <= "―" or c == "−":
+            t = "-"
+        else:
+            t = unicodedata.normalize("NFKC", c)
+            if t != c and unicodedata.category(c) == "No":
+                t = c  # 上标、下标、分数（10⁵、½）保持原样，不变成普通数字
+        for ch in t:
+            out.append(ch)
+            pos.append(i)
+        i += 1
+    return "".join(out), pos
 
 
-def _extract_docx_annots(path: str) -> dict:
-    comments, highlights, anchored = [], [], {}
-    with zipfile.ZipFile(path, "r") as zf:
-        names = set(zf.namelist())
-        if "word/document.xml" in names:
-            active = []
-            for elem in ET.fromstring(zf.read("word/document.xml")).iter():
-                if elem.tag == f"{W_NS}commentRangeStart":
-                    cid = elem.attrib.get(f"{W_NS}id")
-                    if cid:
-                        active.append(cid); anchored.setdefault(cid, [])
-                elif elem.tag == f"{W_NS}commentRangeEnd":
-                    cid = elem.attrib.get(f"{W_NS}id")
-                    if cid in active:
-                        active.remove(cid)
-                elif elem.tag == f"{W_NS}r":
-                    txt = "".join(t.text for t in elem.findall(f"{W_NS}t") if t.text)
-                    if txt:
-                        for cid in active:
-                            anchored[cid].append(txt)
-                        rpr = elem.find(f"{W_NS}rPr")
-                        if rpr is not None and rpr.find(f"{W_NS}highlight") is not None:
-                            highlights.append({"color": rpr.find(f"{W_NS}highlight").attrib.get(f"{W_NS}val", "yellow"), "text": txt})
-        if "word/comments.xml" in names:
-            for c in ET.fromstring(zf.read("word/comments.xml")).findall(f"{W_NS}comment"):
-                cid = c.attrib.get(f"{W_NS}id", "")
-                comments.append({
-                    "id": cid, "author": c.attrib.get(f"{W_NS}author", ""),
-                    "date": c.attrib.get(f"{W_NS}date", ""),
-                    "anchor_text": "".join(anchored.get(cid, [])).strip(),
-                    "comment": "".join(t.text for t in c.iter(f"{W_NS}t") if t.text).strip(),
-                })
-    return {"comments": comments, "highlights": highlights}
+def _qnorm(s: str) -> str:
+    return _qnorm_map(s)[0]
+
+
+NEG_EN = re.compile(r"\b(?:no|not|never|neither|nor|without|cannot|none|nothing|lack(?:s|ed|ing)?\s+of|absence\s+of|"
+                    r"fail(?:s|ed|ing)?\s+to|unable\s+to|no\s+evidence)\b|n't\b", re.I)
+NEG_ZH = re.compile(r"不|未|无|没|非|否|勿|禁")
+ZH_BENIGN = re.compile(r"不同|不仅|不断|不久|无论|未来|无菌|无水|无机|非常|无关紧要")
+TOOL_MARK = re.compile(r"\[工作表：[^\]\n]*\]（[^）\n]*）|\[第 \d+ 页\]|\[备注\] ?|\[(?:脚注|尾注)-?\d+\] ?|\[注-?\d+\]")
+
+
+def _blank_marks(text: str) -> str:
+    """工具自己加的标签（工作表头、页码、备注、脚注编号）不算原文：换成占位符，引文不会匹配到它们。"""
+    return TOOL_MARK.sub(lambda m: "\x01" * len(m.group(0)), text)
+
+
+def _negated(t: str, i: int) -> bool:
+    """引文前面、同一分句里有否定词，就不判为核对通过。"""
+    before = t[max(0, i - 120):i]
+    clause = re.split(r"\.\s|[;:!?\u3002\uff1b\uff1a\uff01\uff1f]", before)[-1]
+    words = clause.split()
+    if NEG_EN.search(" ".join(words[-8:])):
+        return True
+    zh = re.split(r"[,\uff0c]", clause)[-1][-15:]
+    return bool(NEG_ZH.search(ZH_BENIGN.sub("", zh)))
+
+
+def _quote_hits(q: str, t: str) -> list[int]:
+    """严格匹配：逐字、区分大小写。数字两端不能紧挨数字、小数点、千分位或正负号；英文单词两端不能被截断。"""
+    hits, i = [], t.find(q)
+    while i != -1 and len(hits) < 50:
+        j = i + len(q)
+        prev = t[i - 1] if i > 0 else ""
+        nxt = t[j] if j < len(t) else ""
+        ok = True
+        if q[0].isdigit() and prev and (prev.isdigit() or prev in ".,-+±~^" or
+                                        (prev == " " and i > 1 and t[i - 2].isdigit() and re.match(r"\d{3}(?!\d)", q))):
+            ok = False
+        if q[-1].isdigit() and nxt and (nxt.isdigit() or (nxt in ".," and j + 1 < len(t) and t[j + 1].isdigit())):
+            ok = False
+        if q[0].isascii() and q[0].isalpha() and prev.isascii() and prev.isalpha():
+            ok = False
+        if q[-1].isascii() and q[-1].isalpha() and nxt.isascii() and nxt.isalpha():
+            ok = False
+        if ok:
+            hits.append(i)
+        i = t.find(q, i + 1)
+    return hits
+
+
+def _accepted(text: str) -> str:
+    """Word 修订：接受全部修订后的文本。"""
+    text = re.sub(r"\[-删改:[^\]]*\]", "", text)
+    return re.sub(r"\[\+修订:([^\]]*)\]", r"\1", text)
+
+
+def _rejected(text: str) -> str:
+    """Word 修订：拒绝全部修订（修订前）的文本。"""
+    text = re.sub(r"\[\+修订:[^\]]*\]", "", text)
+    return re.sub(r"\[-删改:([^\]]*)\]", r"\1", text)
+
+
+def _find_quote(q: str, src: str):
+    """在 src 里找引文。返回 ('verified'|'negated', 位置描述, 原句) 或 None。"""
+    t, tmap = _qnorm_map(_blank_marks(src))
+
+    def orig(a, b):
+        a0 = tmap[min(max(0, a), len(tmap) - 1)]
+        b0 = tmap[min(len(tmap) - 1, max(0, b - 1))] + 1
+        return re.sub(r"\s+", " ", src[a0:b0].replace("\x01", "")).strip()
+
+    negated = None
+    for i in _quote_hits(q, t):
+        where = _page_line(src, tmap[i])
+        if _negated(t, i):
+            negated = negated or ("negated", where, orig(i - 60, i + len(q) + 40))
+            continue
+        return "verified", where, orig(i - 40, i + len(q) + 40)
+    return negated
+
+
+def cmd_quote(args):
+    for tx in args.text:
+        _quote_one(argparse.Namespace(file=args.file, text=tx, expect_sha=args.expect_sha))
+
+
+def _quote_one(args):
+    rel = _guard(args.file)
+    idx = _load_index()
+    try:
+        text, rec, dirty = _get_text(rel, idx, verify=True)
+    except Missing:
+        print(json.dumps({"path": rel, "status": "missing"}, ensure_ascii=False))
+        sys.exit(2)
+    except NotReadable as e:
+        _save_index(idx)
+        print(json.dumps({"path": rel, "status": "inconclusive",
+                          "reason": f"{e.rec.get('status')}：{e.rec.get('reason')}"}, ensure_ascii=False))
+        return
+    if dirty:
+        _save_index(idx)
+    if args.expect_sha and not rec["sha256"].startswith(args.expect_sha):
+        print(json.dumps({"path": rel, "status": "file_changed", "current_sha": rec["sha256"][:8]}, ensure_ascii=False))
+        sys.exit(2)
+    q = _qnorm(args.text).strip()
+    if not q:
+        print(json.dumps({"path": rel, "status": "empty_quote"}, ensure_ascii=False))
+        return
+    revised = bool(rec.get("has_revisions"))
+    main = _accepted(text) if revised else text
+    found = _find_quote(q, main)
+    if found and found[0] == "verified":
+        out = {"path": rel, "status": "verified", "where": found[1], "original": found[2]}
+        if revised and not _find_quote(q, _rejected(text)):
+            out["note"] = "引文含 Word 里尚未接受的修订内容（按接受全部修订后的文本核对）"
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    if found:
+        print(json.dumps({"path": rel, "status": "negated_in_source", "where": found[1], "original": found[2],
+                          "note": "原文同一分句里引文前面有否定词，意思可能反了，标待核实"}, ensure_ascii=False))
+        return
+    if revised:
+        old = _find_quote(q, _rejected(text))
+        if old:
+            print(json.dumps({"path": rel, "status": "deleted_in_revision", "where": old[1], "original": old[2],
+                              "note": "这段文字在 Word 修订里已被删改，现行文本里没有，标待核实"}, ensure_ascii=False))
+            return
+    t, tmap = _qnorm_map(_blank_marks(main))
+    tokens = sorted(set(re.findall(r"[A-Za-z]{4,}|\d+(?:\.\d+)?|[一-鿿]{2,}", q)), key=len, reverse=True)[:5]
+    best = (0.0, 0, 0)
+    for tok in tokens:
+        k, n = t.find(tok), 0
+        while k != -1 and n < 20:
+            a = max(0, k - len(q))
+            win = t[a: k + len(q)]
+            for s0 in range(0, max(1, len(win) - len(q) + 1), max(1, len(q) // 8)):
+                cand = win[s0:s0 + len(q)]
+                r = difflib.SequenceMatcher(None, q, cand, autojunk=False).ratio()
+                if r > best[0]:
+                    best = (r, a + s0, a + s0 + len(cand))
+            k = t.find(tok, k + 1)
+            n += 1
+    res = {"path": rel, "status": "mismatch", "note": "原文里找不到这句；把最接近的原文给用户看，标待核实"}
+    if best[0] > 0 and tmap:
+        a0 = tmap[min(best[1], len(tmap) - 1)]
+        b0 = tmap[min(best[2], len(tmap)) - 1] + 1
+        res.update(closest=re.sub(r"\s+", " ", main[a0:b0].replace("\x01", "")).strip()[:200],
+                   closest_ratio=round(best[0], 2), where=_page_line(main, a0))
+        if best[0] > 0.999:
+            res["note"] = ("这段文字在原文里只作为更长的数字或单词的一部分出现（或前面有正负号、千分位、"
+                           "否定以外的连接），不算原文出处，标待核实")
+    print(json.dumps(res, ensure_ascii=False))
+
+
+def _range(spec: str) -> tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", spec or "")
+    if not m:
+        print(f"错误：范围要写成 N 或 N-M：{spec}", file=sys.stderr)
+        sys.exit(1)
+    a = int(m.group(1))
+    return a, int(m.group(2) or a)
 
 
 def cmd_read(args):
+    if args.annots:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import annots  # noqa: E402
+        for p in args.paths:
+            annots.report(_guard(p), _kb_dir())
+        return
+    idx = _load_index()
+    dirty = False
     for p in args.paths:
         rel = _guard(p)
-        if args.annots:
-            ext = os.path.splitext(rel)[1].lower()
-            res = _extract_docx_annots(rel) if ext == ".docx" else ({"annotations": _extract_pdf_annots(rel)} if ext == ".pdf" else {"note": f"不支持批注:{ext}"})
-            print(json.dumps({"path": rel, **res}, ensure_ascii=False, indent=2))
+        try:
+            text, rec, d = _get_text(rel, idx, verify=True)
+            dirty |= d
+        except Missing:
+            print(f"=== ./{rel}：文件不存在")
             continue
-        text, rec, _ = _get_cached_text(rel)
+        except NotReadable as e:
+            dirty = True
+            print(f"=== ./{rel}：读不出正文（{e.rec.get('status')}：{e.rec.get('reason')}）")
+            continue
         if args.offset is not None:
             window = text[max(0, args.offset):]
         elif args.page:
             pages = text.split("\f")
-            parts = args.page.split("-")
-            a, b = int(parts[0]), int(parts[-1])
-            window = "\n--- PAGE ---\n".join(pages[max(0, a-1):min(len(pages), b)])
+            a, b = _range(args.page)
+            la, lb = _range(args.lines) if args.lines else (1, 10 ** 9)
+            parts = []
+            for pno in range(max(1, a), min(len(pages), b) + 1):
+                lns = pages[pno - 1].splitlines()
+                body = "\n".join(f"L{i}: {ln}" for i, ln in enumerate(lns, 1) if la <= i <= lb)
+                parts.append(f"--- p.{pno} ---\n{body}")
+            window = "\n".join(parts)
         elif args.lines:
             lns = text.splitlines()
-            parts = args.lines.split("-")
-            a, b = int(parts[0]), int(parts[-1])
-            window = "\n".join(lns[max(0, a-1):min(len(lns), b)])
+            a, b = _range(args.lines)
+            window = "\n".join(f"L{i}: {ln}" for i, ln in enumerate(lns, 1) if a <= i <= b)
         else:
             window = text
-        trunc = len(window) > args.max_chars
-        out = window[:args.max_chars]
-        print(f"=== ./{rel} (pages={rec['pages']}, total_chars={len(text)}, shown={len(out)}{', TRUNCATED' if trunc else ''}) ===")
-        print(out)
+        args.max_chars = max(1, min(args.max_chars, READ_HARD_CAP))
+        cut = len(window) > args.max_chars
+        print(f"=== ./{rel}（共 {rec['pages']} 页 / {len(text)} 字，显示 {min(len(window), args.max_chars)} 字"
+              f"{'，已截断：用 --offset 或 --page 继续' if cut else ''}）===")
+        print(window[:args.max_chars].replace("\f", "\n--- 换页 ---\n"))
+    if dirty:
+        _save_index(idx)
+
+
+def _load_sources() -> list:
+    if not os.path.isfile(SOURCES_FILE):
+        return []
+    return json.load(open(SOURCES_FILE, encoding="utf-8"))
+
+
+def _save_sources(s: list) -> None:
+    os.makedirs(os.path.dirname(SOURCES_FILE), exist_ok=True)
+    with open(SOURCES_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
 
 
 def cmd_register(args):
     rel = _guard(args.file)
-    rec = _probe_one(rel, extract=True)
-    if rec["status"] != "ok":
-        print(f"[拦截] 未通过完整性检查 ({rec['status']}: {rec['reason']}): ./{rel}", file=sys.stderr)
+    try:
+        rec = _probe_one(rel, extract=True)
+    except Missing:
+        print(f"错误：文件不存在 ./{rel}", file=sys.stderr)
+        sys.exit(1)
+    if rec["status"] != "ok" and not (rec["status"] == "unsupported" and rec.get("original_ok")):
+        print(f"[拦截] 不能登记（{rec['status']}：{rec['reason']}）：./{rel}", file=sys.stderr)
         sys.exit(2)
-    sources = json.load(open(SOURCES_FILE, "r", encoding="utf-8")) if os.path.isfile(SOURCES_FILE) else []
+    sources = _load_sources()
     if args.supersedes:
         old_rel = _guard(args.supersedes)
         old = next((s for s in sources if s["path"] == old_rel), None)
         if not old:
-            print(f"错误：--supersedes 未登记: ./{old_rel}", file=sys.stderr)
+            print(f"错误：--supersedes 的旧版尚未登记：./{old_rel}", file=sys.stderr)
             sys.exit(1)
         old.update(status="superseded", superseded_by=rel, superseded_at=_now())
-    cur = next((s for s in sources if s["path"] == rel), None)
-    entry = {"path": rel, "sha256": rec["sha256"], "version": args.version, "status": "current", "registered_at": _now()}
+    entry = {"path": rel, "sha256": rec["sha256"], "version": args.version, "status": "current",
+             "kind": "text" if rec["status"] == "ok" else "original", "registered_at": _now()}
     if args.supersedes:
         entry["supersedes"] = _guard(args.supersedes)
+    cur = next((s for s in sources if s["path"] == rel), None)
     if cur:
         cur.update(entry)
     else:
         sources.append(entry)
-    os.makedirs(os.path.dirname(SOURCES_FILE), exist_ok=True)
-    json.dump(sources, open(SOURCES_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print(f"已登记: ./{rel} version={args.version} sha={rec['sha256'][:8]} status=current")
+    _save_sources(sources)
+    _log(f"register ./{rel} version={args.version} sha={rec['sha256'][:8]}" + (f" supersedes=./{entry['supersedes']}" if args.supersedes else ""))
+    print(f"已登记：./{rel}（{args.version}，{entry['kind']}，指纹 {rec['sha256'][:8]}）")
 
 
 def cmd_check(_args):
     if not os.path.isfile(SOURCES_FILE):
-        print("knowledge/sources.json 不存在（直检模式）。")
+        print("没有 knowledge/sources.json（直检模式，不需要核对登记）。")
         return
-    sources = json.load(open(SOURCES_FILE, "r", encoding="utf-8"))
-    res = {"changed": [], "missing": [], "unreadable": [], "unregistered_raw": []}
+    sources = _load_sources()
+    res = {"changed": [], "missing": [], "unregistered_raw": []}
     for s in sources:
-        if s.get("status") != "current":
-            continue
         p = s["path"]
         if not os.path.isfile(p):
-            res["missing"].append(p); continue
-        try:
-            sha = _sha256(p)
-        except OSError as exc:
-            res["unreadable"].append({"path": p, "reason": str(exc)}); continue
-        if sha != s["sha256"]:
-            res["changed"].append({"path": p, "old": s["sha256"][:8], "new": sha[:8]})
+            res["missing"].append(f"./{p}（{s.get('status')}）")
+            continue
+        if _sha256(p) != s["sha256"]:
+            res["changed"].append(f"./{p}（登记 {s['sha256'][:8]}，现在 {_sha256(p)[:8]}）")
     reg = {s["path"] for s in sources}
+    folders = {os.path.dirname(p) or "." for p in reg if not p.startswith("knowledge" + os.sep)}
+    folders = {f for f in folders if f != "." and os.path.isdir(f)}
     if os.path.isdir(RAW_DIR):
-        for p in _walk_files([RAW_DIR])[0]:
-            if p not in reg:
-                res["unregistered_raw"].append(p)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+        folders.add(RAW_DIR)
+    for p in _walk_files(sorted(folders))[0] if folders else []:
+        if p not in reg and os.path.basename(p) not in JUNK_FILES and not os.path.basename(p).startswith("~$"):
+            res["unregistered_raw"].append(f"./{p}")
+    print(f"已登记 {len(sources)} 条｜被改动 {len(res['changed'])}，缺失 {len(res['missing'])}，"
+          f"资料文件夹里新出现未登记 {len(res['unregistered_raw'])}")
+    for k, label in (("changed", "被改动（引用它的页可能过期）"), ("missing", "缺失"), ("unregistered_raw", "未登记")):
+        for x in res[k][:30]:
+            print(f"  [{label}] {x}")
+
+
+# ----------------------------------------------------------------------------- 快照与撤销
+
+SNAP_ID = re.compile(r"^[0-9A-Za-z_-]+$")
+
+
+def _state(paths: list[str]) -> dict:
+    """路径 -> 指纹（不存在为 None），目录展开为其中的文件。"""
+    out = {}
+    for p in paths:
+        if os.path.isfile(p):
+            out[p] = _sha256(p)
+        elif os.path.isdir(p):
+            for f in _walk_files([p])[0]:
+                out[f] = _sha256(f)
+        else:
+            out.setdefault(p, None)
+    return out
+
+
+def _dirs_now(roots: list[str]) -> list[str]:
+    """快照时已经存在的目录（含各范围的上级目录），撤销时这些目录一律不删。"""
+    out = set()
+    for r in roots:
+        d = r
+        while d and d not in (".", os.sep):
+            if os.path.isdir(d):
+                out.add(d)
+            d = os.path.dirname(d)
+        if os.path.isdir(r):
+            for root, dirs, _ in os.walk(r):
+                dirs[:] = [x for x in dirs if x not in TOOL_DIRS]
+                out.add(os.path.normpath(root))
+    return sorted(out)
+
+
+def _manifest_path(sid: str) -> str:
+    if not SNAP_ID.match(sid or ""):
+        print(f"错误：快照编号不合法：{sid}", file=sys.stderr)
+        sys.exit(2)
+    return os.path.join(_snap_root(), sid, "manifest.json")
+
+
+def _snap_key(sid: str):
+    m = re.match(r"^(\d{8}-\d{6})-(\d+)$", sid)
+    return (m.group(1), int(m.group(2))) if m else (sid, 0)
 
 
 def cmd_snapshot(args):
-    snap_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    sdir = os.path.join(_snap_root(), snap_id)
-    os.makedirs(sdir, exist_ok=True)
-    manifest = {"id": snap_id, "created_at": _now(), "op": args.op, "items": []}
+    if args.seal is not None:
+        sid = args.seal
+        root = _snap_root()
+        if sid == "latest":
+            cands = []
+            if os.path.isdir(root):
+                for d in os.listdir(root):
+                    mp = os.path.join(root, d, "manifest.json")
+                    if SNAP_ID.match(d) and os.path.isfile(mp):
+                        try:
+                            if "post" not in json.load(open(mp, encoding="utf-8")):
+                                cands.append(d)
+                        except ValueError:
+                            pass
+            if not cands:
+                print("没有待封存的快照。", file=sys.stderr)
+                sys.exit(1)
+            sid = sorted(cands, key=_snap_key)[-1]
+        mp = _manifest_path(sid)
+        if not os.path.isfile(mp):
+            print(f"错误：找不到快照 {sid}", file=sys.stderr)
+            sys.exit(1)
+        man = json.load(open(mp, encoding="utf-8"))
+        if "post" in man:
+            print(f"[拦截] 快照 {sid} 已在 {man.get('sealed_at')} 封存过，不重复封存（之后的改动不算本次写入）。", file=sys.stderr)
+            sys.exit(2)
+        post = _state(man["roots"])
+        for p in man["pre"]:
+            post.setdefault(p, _sha256(p) if os.path.isfile(p) else None)
+        written = sorted(p for p in post if post[p] != man["pre"].get(p))
+        man.update(sealed_at=_now(), post=post, written=written)
+        json.dump(man, open(mp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        _log(f"seal {sid}：本次写入 {len(written)} 个文件")
+        print(f"已封存 {sid}：本次写入或删除了 {len(written)} 个文件" + ("：" + "、".join(f"./{p}" for p in written[:10]) if written else ""))
+        return
+    if not args.paths:
+        print("用法：kb snapshot <要写入的文件或目录...> --op \"做什么\"；写完后 kb snapshot --seal <编号>", file=sys.stderr)
+        sys.exit(1)
+    roots = []
     for p in args.paths:
         rel = _guard(p)
-        if os.path.isfile(rel):
-            dst = os.path.join(sdir, "files", rel)
+        if rel == ".":
+            print("错误：不能对整个工作区做快照，请指定要写入的文件或子目录。", file=sys.stderr)
+            sys.exit(2)
+        if any(part in TOOL_DIRS for part in rel.split(os.sep)):
+            print(f"错误：./{rel} 是派生数据或工具目录，不做快照。", file=sys.stderr)
+            sys.exit(2)
+        roots.append(rel)
+    root = _snap_root()
+    os.makedirs(root, exist_ok=True)
+    base = datetime.now().strftime("%Y%m%d-%H%M%S")
+    n = 1
+    while os.path.exists(os.path.join(root, f"{base}-{n}")):
+        n += 1
+    sid = f"{base}-{n}"
+    sdir = os.path.join(root, sid)
+    os.makedirs(os.path.join(sdir, "files"))
+    pre = _state(roots)
+    for p, sha in pre.items():
+        if sha is not None:
+            dst = os.path.join(sdir, "files", p)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(rel, dst)
-            manifest["items"].append({"path": rel, "state": "exists", "sha256": _sha256(rel)})
-        else:
-            manifest["items"].append({"path": rel, "state": "absent", "sha256": None})
-    json.dump(manifest, open(os.path.join(sdir, "manifest.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    os.makedirs(os.path.dirname(os.path.abspath(_log_file())), exist_ok=True)
-    with open(_log_file(), "a", encoding="utf-8") as lf:
-        lf.write(f"- [{_now()}] snapshot={snap_id} op=\"{args.op}\" files={len(manifest['items'])}\n")
-    print(f"快照已创建: {snap_id}（{len(manifest['items'])} 项）")
+            shutil.copy2(p, dst)
+    man = {"id": sid, "created_at": _now(), "op": args.op or "", "roots": roots, "pre": pre, "pre_dirs": _dirs_now(roots)}
+    json.dump(man, open(os.path.join(sdir, "manifest.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    kept = sum(1 for v in pre.values() if v)
+    _log(f"snapshot {sid} op=\"{args.op}\" 留底 {kept} 个文件，范围 " + "、".join(f"./{r}" for r in roots))
+    print(f"快照已创建：{sid}（留底 {kept} 个文件）。写完立刻运行：kb snapshot --seal {sid}")
+
+
+def _safe_target(p: str) -> bool:
+    """撤销只动工作区内的真实路径：路径本身或任何上级目录是指向工作区外的链接时跳过。"""
+    return _inside(os.path.realpath(p)) and _inside(os.path.realpath(os.path.dirname(os.path.abspath(p))))
 
 
 def cmd_rollback(args):
-    sdir = os.path.join(_snap_root(), args.snap_id)
-    mpath = os.path.join(sdir, "manifest.json")
-    if not os.path.isfile(mpath):
-        print(f"错误：找不到快照 {args.snap_id}", file=sys.stderr)
+    mp = _manifest_path(args.snap_id)
+    if not os.path.isfile(mp):
+        print(f"错误：找不到快照 {args.snap_id}（快照都在 ./{_snap_root()}/）", file=sys.stderr)
         sys.exit(1)
-    manifest = json.load(open(mpath, "r", encoding="utf-8"))
-    target_rel = _guard(args.file) if getattr(args, "file", None) else None
-    items = [it for it in manifest["items"] if not target_rel or os.path.normpath(it["path"]) == os.path.normpath(target_rel)]
-    if target_rel and not items:
-        print(f"错误：快照 {args.snap_id} 中不包含 ./{target_rel}", file=sys.stderr)
-        sys.exit(1)
-    restored, deleted = [], []
-    for it in items:
-        rel = _guard(it["path"])
-        if it["state"] == "exists":
-            src = os.path.join(sdir, "files", rel)
-            if not args.dry_run:
-                os.makedirs(os.path.dirname(os.path.abspath(rel)), exist_ok=True)
-                shutil.copy2(src, rel)
-            restored.append(rel)
-        elif it["state"] == "absent" and os.path.isfile(rel):
-            if not args.dry_run:
-                os.remove(rel)
-                parent = os.path.dirname(rel)
-                while parent and parent not in (".", "") and os.path.isdir(parent) and not os.listdir(parent):
-                    os.rmdir(parent); parent = os.path.dirname(parent)
-            deleted.append(rel)
-    print(f"回滚{'预演' if args.dry_run else '完成'} ({args.snap_id}): 恢复 {len(restored)} 项, 删除新建 {len(deleted)} 项")
-    if restored:
-        print("  恢复:", ", ".join(f"./{x}" for x in restored[:15]))
-    if deleted:
-        print("  删除:", ", ".join(f"./{x}" for x in deleted[:15]))
-    if target_rel and _is_maintain():
-        print("  提示：仅撤回单文件时，请确认 ./knowledge/INDEX.md、index.md 或相关笔记引用是否仍一致。")
+    man = json.load(open(mp, encoding="utf-8"))
+    sdir = os.path.dirname(mp)
+    pre, post = man["pre"], man.get("post")
+    pre_dirs = set(man.get("pre_dirs") or [])
+    cur = _state(man["roots"])
+    for p in set(pre) | set(post or {}):
+        cur.setdefault(p, _sha256(p) if os.path.isfile(p) else None)
+    only = os.path.normpath(_guard(args.file)) if args.file else None
+    restore, delete, conflict, others = [], [], [], []
+    for p in sorted(set(pre) | set(post or {}) | set(cur)):
+        if only and os.path.normpath(p) != only:
+            continue
+        c, b = cur.get(p), pre.get(p)
+        if post is None:
+            if c == b:
+                continue
+            if args.force:
+                (restore if b else delete).append(p)
+            else:
+                conflict.append((p, "快照没有封存，无法确认这处改动是不是本 Skill 写的"))
+            continue
+        if p in post:
+            a = post[p]
+            if a == b:
+                continue
+            if c != a:
+                conflict.append((p, "封存之后又被改动或删除过（可能是用户自己的修改）"))
+                continue
+            (restore if b else delete).append(p)
+        elif c is not None:
+            others.append(p)
+    unsafe = [p for p in restore + delete if not _safe_target(p)]
+    for p in unsafe:
+        conflict.append((p, "路径经过指向工作区外的链接，不动"))
+    restore = [p for p in restore if p not in unsafe]
+    delete = [p for p in delete if p not in unsafe]
+    if only and not (restore or delete or conflict or others):
+        print(f"快照 {man['id']} 里没有需要撤回的 ./{only}")
+        return
+    verb = "预演" if args.dry_run else "执行"
+    print(f"撤销{verb}（{man['id']}，{man.get('op', '')}）：恢复 {len(restore)} 个，删除本 Skill 新建的 {len(delete)} 个，"
+          f"跳过 {len(conflict)} 个，保留快照后别人新放的 {len(others)} 个")
+    for p in restore:
+        print(f"  恢复  ./{p}")
+    for p in delete:
+        print(f"  删除  ./{p}")
+    for p, why in conflict:
+        print(f"  跳过  ./{p}：{why}")
+    for p in others:
+        print(f"  保留  ./{p}（快照封存后才出现，不是本 Skill 写的）")
+    if args.dry_run:
+        return
+    undo = os.path.join(sdir, "undo-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    for p in restore + delete:  # 动手前先把当前版本备份，撤销本身也可以反悔
+        if os.path.isfile(p):
+            dst = os.path.join(undo, p)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(p, dst)
+    for p in restore:
+        os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+        shutil.copy2(os.path.join(sdir, "files", p), p)
+    for p in delete:
+        if os.path.isfile(p):
+            os.remove(p)
+            d = os.path.dirname(p)
+            while d and d not in (".", "") and d not in pre_dirs and man.get("pre_dirs") is not None \
+                    and os.path.isdir(d) and not os.path.islink(d) and not os.listdir(d):
+                os.rmdir(d)
+                d = os.path.dirname(d)
+    for r in man["roots"]:
+        if man.get("pre_dirs") is not None and r not in pre_dirs and os.path.isdir(r) and not os.path.islink(r) \
+                and not os.listdir(r):
+            os.rmdir(r)
+    if restore or delete:
+        print(f"撤销前的当前版本已备份到 ./{undo}")
+    _log(f"rollback {man['id']}：恢复 {len(restore)}，删除 {len(delete)}，跳过 {len(conflict)}，保留他人文件 {len(others)}"
+         + (f"，备份 ./{undo}" if restore or delete else ""))
+    if conflict:
+        sys.exit(3)
 
+
+# ----------------------------------------------------------------------------- Uni-Parser（可选）
+
+def cmd_remote_parse(args):
+    files = []
+    for p in args.files:
+        rel = _guard(p)
+        if os.path.isdir(rel):
+            print(f"[拦截] 只接受用户同意的单个文件，不接受文件夹：./{rel}", file=sys.stderr)
+            sys.exit(2)
+        if not os.path.isfile(rel):
+            print(f"[拦截] 文件不存在：./{rel}", file=sys.stderr)
+            sys.exit(2)
+        with open(rel, "rb") as f:
+            if not f.read(5).startswith(b"%PDF-") and os.path.splitext(rel)[1].lower() not in (".png", ".jpg", ".jpeg"):
+                print(f"[拦截] Uni-Parser 只处理 PDF 和图片：./{rel}", file=sys.stderr)
+                sys.exit(2)
+        files.append(rel)
+    plan = []
+    for rel in files:
+        sha = _sha256(rel)
+        cached, meta = _read_cache(sha)
+        pages = _pdf_page_count(rel) if rel.lower().endswith(".pdf") else 1
+        plan.append((rel, sha, pages, cached is not None and meta.get("extractor") == "uniparser"))
+    todo = [x for x in plan if not x[3]]
+    total_pages = sum(x[2] for x in todo)
+    print(f"Uni-Parser 计划：{len(todo)} 个文件需上传解析，共约 {total_pages} 页，预计 {total_pages * UNIPARSER_YUAN_PER_PAGE:.2f} 元"
+          f"（0.05 元/页，解析成功才收费）；{len(plan) - len(todo)} 个已有本地解析结果，不再上传")
+    for rel, sha, pages, done in plan:
+        print(f"  {'已解析' if done else '待上传'}  ./{rel}（约 {pages} 页）")
+    if not args.confirm:
+        print("尚未上传。把上面的清单和费用告诉用户；用户明确同意后，加 --confirm 重新运行。")
+        return
+    exe = shutil.which("uniparser")
+    if not exe:
+        print("未找到 uniparser 命令：请按 https://github.com/dptech-corp/UniParser-Tools 安装并运行 uniparser auth。", file=sys.stderr)
+        sys.exit(1)
+    idx = _load_index()
+    for rel, sha, pages, done in todo:
+        out_dir = os.path.join(_kb_dir(), "tmp_uniparser", sha[:12])
+        os.makedirs(out_dir, exist_ok=True)
+        _log(f"uniparser_upload ./{rel} sha={sha[:8]} pages≈{pages}")
+        try:
+            res = subprocess.run([exe, "parse", os.path.abspath(rel), "-o", os.path.abspath(out_dir)],
+                                 capture_output=True, timeout=1800)
+            mds = [os.path.join(r, f) for r, _, fs in os.walk(out_dir) for f in sorted(fs) if f.lower().endswith(".md")]
+            if res.returncode != 0 or not mds:
+                err = (res.stderr or res.stdout).decode("utf-8", errors="replace")[:150]
+                print(f"  失败  ./{rel}：{err.strip() or '没有生成 Markdown'}")
+                continue
+            text = open(mds[0], encoding="utf-8", errors="replace").read()
+            _write_cache(sha, text, {"status": "ok", "extractor": "uniparser", "pages": pages, "encoding": None,
+                                     "has_revisions": False})
+            idx.pop(rel, None)
+            print(f"  完成  ./{rel}（结果已永久缓存到本地，同一文件不再重复上传）")
+        except Exception as exc:
+            print(f"  失败  ./{rel}：{exc}")
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+    _save_index(idx)
+
+
+# ----------------------------------------------------------------------------- 入口
 
 def main():
     for stream in (sys.stdout, sys.stderr):
@@ -1067,57 +1668,66 @@ def main():
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    ap = argparse.ArgumentParser(description="kb-steward 统一纯标准库工具")
+    ap = argparse.ArgumentParser(description="kb-steward 核心工具")
     sub = ap.add_subparsers(dest="cmd")
 
-    sub.add_parser("status", help="查看工作区范围、模式、解析器与目录概况")
+    p = sub.add_parser("status", help="工作范围、模式、可读格式与目录概况")
+    p.add_argument("path", nargs="?", default=None, help="可选：查看某个子目录的文件分布")
 
-    p_pr = sub.add_parser("probe", help="多格式体检、缓存抽取、去重与目录树认证")
-    p_pr.add_argument("paths", nargs="+")
-    p_pr.add_argument("--force-extract", action="store_true")
-    p_pr.add_argument("--parser", choices=("auto", "uniparser"), default="auto", help="PDF 解析器（默认本地 auto；uniparser 需用户明确同意上传后使用）")
-    p_pr.add_argument("--certify-out", default=None)
-    p_pr.add_argument("--compare", default=None)
+    p = sub.add_parser("probe", help="体检：坏件、类型、编码、重复、跳过项计数")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--force-extract", action="store_true", help="大目录也立刻抽取全部正文")
+    p.add_argument("--certify-out", default=None)
+    p.add_argument("--compare", default=None)
 
-    p_gr = sub.add_parser("grep", help="缓存检索或引文核验（--quote）")
-    p_gr.add_argument("terms", nargs="+")
-    p_gr.add_argument("--in", dest="in_path", default=None)
-    p_gr.add_argument("--max", type=int, default=25)
-    p_gr.add_argument("--quote", default=None, help="指定文件路径做逐字/近似引文核验")
-    p_gr.add_argument("--expect-sha", default=None)
+    p = sub.add_parser("grep", help="检索资料")
+    p.add_argument("terms", nargs="+")
+    p.add_argument("--in", dest="in_path", default=None)
+    p.add_argument("--max", type=int, default=25)
 
-    p_rd = sub.add_parser("read", help="分页/分行/按偏移小窗读取或抽原生批注（--annots）")
-    p_rd.add_argument("paths", nargs="+")
-    p_rd.add_argument("--page", default=None)
-    p_rd.add_argument("--lines", default=None)
-    p_rd.add_argument("--offset", type=int, default=None, help="从第 N 个字符起读取（适合无换行长单行文本）")
-    p_rd.add_argument("--annots", action="store_true")
-    p_rd.add_argument("--max-chars", type=int, default=5000)
+    p = sub.add_parser("quote", help="严格核对一句原文或一个数字")
+    p.add_argument("file")
+    p.add_argument("text", nargs="+", help="一句或多句原文，每句一个参数；每句输出一行 JSON")
+    p.add_argument("--expect-sha", default=None)
 
-    p_reg = sub.add_parser("register", help="坏件门禁后登记资料")
-    p_reg.add_argument("file")
-    p_reg.add_argument("--version", required=True)
-    p_reg.add_argument("--supersedes", default=None)
+    p = sub.add_parser("read", help="按页/行/字符偏移读取")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--page", "--pages", dest="page", default=None, help="页或页范围：3 或 2-4；输出带页内行号")
+    p.add_argument("--lines", default=None, help="行范围：12 或 10-30；与 --page 同用时为页内行号（与 grep 的 L 对应）")
+    p.add_argument("--offset", type=int, default=None)
+    p.add_argument("--max-chars", type=int, default=READ_CAP)
+    p.add_argument("--annots", action="store_true", help="改用 scripts/annots.py 提取批注")
 
-    sub.add_parser("check", help="核对已登记资料哈希篡改与缺失")
+    p = sub.add_parser("register", help="登记资料")
+    p.add_argument("file")
+    p.add_argument("--version", required=True)
+    p.add_argument("--supersedes", default=None)
 
-    p_sn = sub.add_parser("snapshot", help="写前快照并记录日志")
-    p_sn.add_argument("paths", nargs="+")
-    p_sn.add_argument("--op", required=True)
+    sub.add_parser("check", help="核对已登记资料")
 
-    p_rb = sub.add_parser("rollback", help="按快照恢复并清理新建文件与空目录")
-    p_rb.add_argument("snap_id")
-    p_rb.add_argument("--file", default=None, help="仅撤回快照中的指定单个文件")
-    p_rb.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("snapshot", help="写前留底 / 写后封存")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--op", default="")
+    p.add_argument("--seal", nargs="?", const="latest", default=None, help="封存快照：记录本次写了哪些文件")
+
+    p = sub.add_parser("rollback", help="撤销本 Skill 写过的文件")
+    p.add_argument("snap_id")
+    p.add_argument("--file", default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true", help="仅用于未封存的旧快照：把所有改动都当作本 Skill 写的")
+
+    p = sub.add_parser("remote-parse", help="可选：经用户同意后用 Uni-Parser 解析指定 PDF")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--confirm", action="store_true")
 
     args = ap.parse_args()
-    dispatch = {"status": cmd_status, "probe": cmd_probe, "grep": cmd_grep, "read": cmd_read,
-                "register": cmd_register, "check": cmd_check, "snapshot": cmd_snapshot, "rollback": cmd_rollback}
-    fn = dispatch.get(args.cmd)
-    if fn:
-        fn(args)
-    else:
-        ap.print_help(); sys.exit(1)
+    fn = {"status": cmd_status, "probe": cmd_probe, "grep": cmd_grep, "quote": cmd_quote, "read": cmd_read,
+          "register": cmd_register, "check": cmd_check, "snapshot": cmd_snapshot, "rollback": cmd_rollback,
+          "remote-parse": cmd_remote_parse}.get(args.cmd)
+    if not fn:
+        ap.print_help()
+        sys.exit(1)
+    fn(args)
 
 
 if __name__ == "__main__":
