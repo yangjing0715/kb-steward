@@ -1,53 +1,64 @@
-# kb-steward：科研资料库管家
+# kb-steward · 科研资料库管家
 
-基于 CowAgent knowledge-wiki（MIT，Copyright (c) 2022 zhayujie），纯 Python 标准库，Windows / macOS / Linux 通用。
+**V8 公开内测**　[下载内测包（ZIP，约 40 KB）](https://github.com/yangjing0715/kb-steward/raw/refs/heads/main/dist/kb-steward-v8.zip) · [查看安装包](dist/kb-steward-v8.zip) · [反馈问题](https://github.com/yangjing0715/kb-steward/issues)
 
-## 五条承诺
+上个月整理文献时记下的数字，今天做组会汇报还能用吗？如果作者更新了补充材料，哪些笔记得重新核实？
 
-1. 不碰用户文件：原件只读，不复制、不移动、不删除。
-2. 只撤销自己写的：写前快照、写后封存；撤销时跳过封存后被别人改过的文件，动手前备份当前版本。
-3. 回答带出处；找不到就说找不到，并说明检索了几篇、几篇读不出。
-4. 跨会话记得：登记账本、操作日志；原件被改过会被发现。
-5. 库大时先定位再读。
+kb-steward 是一个面向科研资料文件夹的 Agent Skill。它帮你整理原件、保存有出处的笔记，在资料换版后找出可能受影响的内容。你可以在玻尔科学空间的**本地工作空间**里试用，打开同一个工作空间的新对话，继续使用之前整理的成果。
 
-## 文件
+## 在玻尔本地工作空间试用
 
-```
-SKILL.md                 主指令
-references/maintain.md   养库、体检、版本更新、撤销
-scripts/kb.py            核心工具（体检、检索、核对、读取、登记、快照、撤销、可选 Uni-Parser）
-scripts/annots.py        附加：PDF / Word 批注、高亮、修订
-```
+1. 下载上方的 `kb-steward-v8.zip`，解压得到 `kb-steward` 文件夹。若直接下载打不开，点「查看安装包」，再选 **Download raw file**。
+2. 在一个测试工作空间内，把整个 `kb-steward` 文件夹放到 `.bohrium/skills/` 下。确认路径为 `.bohrium/skills/kb-steward/SKILL.md`。已有同名 Skill 时，建议换一个工作空间，避免覆盖。
+3. 在工作空间里建一个 `raw/` 文件夹，放入几份非敏感资料的副本。开一个新对话，点名使用 `kb-steward`，指定要整理的文件夹。
 
-## 读得了什么
+脚本需要 Python 3。读取文本型 PDF 还需要本机提供 `pdftotext`。支持常见文本、DOCX、XLSX 和 PPTX。旧版 DOC、XLS、PPT 请先另存为新格式。扫描件可能读不出，另有可选的付费远程解析，需先确认费用和要上传的文件。
 
-| 格式 | 怎么读 |
-|---|---|
-| 文本 | UTF-8 / UTF-16 / GB18030 / Big5 / Shift-JIS，自动判断；判断不了会说「编码不确定」 |
-| Word / PPT / Excel | 自带解析：内容控件、自动编号、脚注、修订痕迹；幻灯片顺序与备注；Excel 空单元格保位、日期、真实行数 |
-| PDF | 本机 pdftotext（Linux/macOS 常见；Windows 需装 poppler）。没有时如实报「缺少 PDF 解析器」 |
-| 扫描件 / 读不出的 PDF | 可选 Uni-Parser（付费，0.05 元/页）：先报页数与费用，用户同意后逐个上传，结果本地缓存不重复付费 |
-| 旧版 .doc/.xls/.ppt | 不读，提示另存为新格式 |
+## 试试这三轮对话
 
-## 常用命令
+**第一次整理资料**
 
-```bash
-KB="<skill目录>/scripts/kb.py"      # Windows: python "<skill目录>\scripts\kb.py"
+> 请用 kb-steward 只整理 raw 文件夹，列出重复件和读不出的文件。帮我建一页文献对比笔记，关键数字标明出处，保留原文件和目录结构。
 
-python3 "$KB" status
-python3 "$KB" probe ./资料
-python3 "$KB" grep "CTAB" "13000 rpm" 离心 --in ./资料
-python3 "$KB" quote ./资料/paper.pdf "Kd of about 1.2 uM"
-python3 "$KB" read ./资料/paper.pdf --page 2
-python3 "$KB" read ./资料/safety.docx --annots
-python3 "$KB" snapshot ./knowledge --op "建库"
-python3 "$KB" snapshot --seal <编号>
-python3 "$KB" rollback <编号> --dry-run
-python3 "$KB" register ./资料/sop_v2.docx --version v2 --supersedes ./资料/sop_v1.docx
-python3 "$KB" check
-python3 "$KB" remote-parse ./资料/scan.pdf          # 只报页数和费用；用户同意后加 --confirm
-```
+**在同一个工作空间开新对话**
 
-## 回归测试
+> 请用上次的对比笔记写一段组会汇报，注明关键数字来自哪篇论文。不同研究的对象、单位或适用条件不一致时，请分开说明。
 
-`kb_adversarial_suite/run_suite.py <kb.py>`：64 条检查（安全与撤销、不说假话、覆盖面、规模、独立评测发现的问题），约 20 秒，只用标准库。
+**放入新版资料后**
+
+> 我更新了补充材料。请对照新旧版本，找出之前的笔记里哪些数字需要复核，列出修改建议和依据，等我确认再改。
+
+## 会写哪些文件
+
+| 位置 | 用途 |
+| --- | --- |
+| `raw/` 或你指定的资料目录 | 保留原件。整理时识别内容完全相同的副本，单列无法读取的文件。 |
+| `knowledge/` | 保存导航、来源登记、知识页和修改提案。跨会话复用依赖这些文件。 |
+| `.kb/` | 保存缓存、日志和快照。需要撤销时请保留这个目录。 |
+
+换版时，工具根据已登记的来源、知识页的标准来源记录和导航链接定位可能受影响的页面。正文里的自由引用需要另行核查。可以先要求预览撤销范围，再确认恢复。快照封存后又被手动改过的文件默认跳过，避免覆盖后续编辑。
+
+## 一次五轮维护试跑
+
+同一项目连续完成建库、提出变更、按授权更新、预览撤销和恢复。两组都通过了五轮。下表是这一次试跑的记录，每行以秒为单位。
+
+| 环节 | 未使用 Skill | 使用 V8 |
+| --- | ---: | ---: |
+| 建库 | 105.4 | 109.3 |
+| 变更提案 | 46.1 | 50.4 |
+| 授权更新 | 198.0 | 58.0 |
+| 预览撤销 | 147.4 | 56.2 |
+| 恢复 | 248.8 | 34.4 |
+| **记录总耗时** | **745.7** | **308.2** |
+
+本次总耗时减少约 58.7%，主要省在更新和撤销。总计按原始记录计算，各轮分别取整到小数点后一位。这是单个项目的受控试跑，不能据此推算玻尔桌面端的日常速度或费用。单次查阅和首次整理有时会更慢。
+
+## 反馈与源码
+
+欢迎在 [Issues](https://github.com/yangjing0715/kb-steward/issues) 留下使用环境、脱敏后的提问、预期结果和实际表现。尤其想了解第二次用资料时有没有少翻原文，有没有引用旧版本，哪些步骤耗时过长。请勿提交未公开的科研原件、个人信息或密钥。
+
+[Skill 指令](SKILL.md) · [维护与撤销手册](references/maintain.md) · [核心脚本](scripts/kb.py) · [批注提取](scripts/annots.py) · [V6 历史版本](https://github.com/yangjing0715/kb-steward/tree/be51e54ec7cdf6329f35f2e08329712156c1f302)
+
+基于 CowAgent knowledge-wiki，保留原作者 zhayujie 的 [MIT 许可声明](LICENSE)。下载包保留 V8 原版文件和随包说明。
+
+ZIP SHA-256 `022528de76177f0093ba40f9696c2f399d9428ca19ff95285c96f0e95ea64c4e`

@@ -8,7 +8,8 @@
     read           按页 / 行 / 字符偏移读取窗口
     quote          严格核对一句原文或一个数字是否出自某文件
     register       登记资料（养库模式），支持 --supersedes
-    check          核对已登记资料是否被改、缺失、未登记
+    sources-header 按账本打印可粘贴的知识页页头，不写文件
+    check          核对已登记资料是否被改、缺失、未登记，可按需追踪受影响的知识页
     snapshot       写前留底；写完用 --seal 封存「本 Skill 写了哪些文件」
     rollback       只撤销本 Skill 写过、且封存后没被别人动过的文件
     remote-parse   可选：经用户同意后，把指定 PDF 交给 Uni-Parser 解析（先报页数与费用）
@@ -844,7 +845,7 @@ def cmd_status(args):
         if len(by_dir) > 40:
             print(f"  …另有 {len(by_dir) - 40} 个目录")
         return
-    mode = "养库（有 knowledge/sources.json，先读 references/maintain.md）" if _is_maintain() else "直检（一次性整理、检索、问答、只读体检）"
+    mode = "养库（有 knowledge/sources.json；查过期用 kb check --impact，建库、改版、撤销时读 references/maintain.md 对应一节）" if _is_maintain() else "直检（一次性整理、检索、问答、只读体检）"
     hint = ""
     if not _is_maintain() and os.path.isfile(os.path.join("knowledge", "index.md")):
         hint = "（检测到 knowledge/index.md 但没有 sources.json：若这是本 Skill 建的库，按 maintain.md 登记后进入养库模式；否则当作普通资料）"
@@ -1361,32 +1362,309 @@ def cmd_register(args):
     print(f"已登记：./{rel}（{args.version}，{entry['kind']}，指纹 {rec['sha256'][:8]}）")
 
 
-def cmd_check(_args):
-    if not os.path.isfile(SOURCES_FILE):
-        print("没有 knowledge/sources.json（直检模式，不需要核对登记）。")
-        return
-    sources = _load_sources()
-    res = {"changed": [], "missing": [], "unregistered_raw": []}
-    for s in sources:
-        p = s["path"]
-        if not os.path.isfile(p):
-            res["missing"].append(f"./{p}（{s.get('status')}）")
+def _relative(path):
+    """页头只做路径匹配，不拿未登记的字符串去访问文件。"""
+    if (not isinstance(path, str) or not path.strip() or os.path.isabs(path)
+            or os.path.splitdrive(path)[0] or re.search(r"^[A-Za-z]:|[\x00-\x1f\x7f\ud800-\udfff]", path)):
+        return None
+    path = path.replace("/", os.sep)
+    if ".." in path.split(os.sep):
+        return None
+    rel = os.path.normpath(path)
+    return rel if rel != "." else None
+
+
+def _ref_key(path):
+    """NFC 仅用于匹配，磁盘访问用实际登记路径。"""
+    rel = _relative(path)
+    return unicodedata.normalize("NFC", rel) if rel else None
+
+
+def _check_path(path):
+    """在访问账本、原件和知识页前逐级排除链接。"""
+    rel = _relative(path)
+    part = ""
+    for name in rel.split(os.sep) if rel else ():
+        part = os.path.join(part, name)
+        if os.path.islink(part):
+            return None
+    return rel
+
+
+def _checked_registry():
+    """逐条校验。不让坏行遮住其他资料，也不用歧义路径推断替代关系。"""
+    if not _check_path(SOURCES_FILE):
+        sys.exit("[拦截] 登记账本或上级目录是链接，未核对。")
+    if not os.path.exists(SOURCES_FILE):
+        return None, set(), {}
+    try:
+        if not os.path.isfile(SOURCES_FILE):
+            raise ValueError
+        with open(SOURCES_FILE, encoding="utf-8-sig") as f:
+            records = json.load(f)
+        if not isinstance(records, list):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        sys.exit("[未核对] 账本不可读或不是 JSON 数组。")
+
+    reg, seen, errors, first = {}, set(), {}, {}
+    for n, row in enumerate(records, 1):
+        path = _check_path(row.get("path")) if isinstance(row, dict) else None
+        if not path:
+            errors[n] = "路径缺失、越界、含链接或不是有效记录"
             continue
-        if _sha256(p) != s["sha256"]:
-            res["changed"].append(f"./{p}（登记 {s['sha256'][:8]}，现在 {_sha256(p)[:8]}）")
-    reg = {s["path"] for s in sources}
-    folders = {os.path.dirname(p) or "." for p in reg if not p.startswith("knowledge" + os.sep)}
-    folders = {f for f in folders if f != "." and os.path.isdir(f)}
-    if os.path.isdir(RAW_DIR):
+        key = _ref_key(path)
+        seen.add(key)
+        sha = row.get("sha256")
+        if not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", sha):
+            errors[n] = f"./{key} 的 SHA256 不是 64 位十六进制"
+        elif key in first:
+            errors[n] = errors[first[key]] = f"./{key} 路径重复，未采用该路径的登记"
+            reg.pop(key, None)
+        else:
+            first[key] = n
+            reg[key] = dict(row, path=path, sha256=sha.lower())
+    return reg, seen, errors
+
+
+def cmd_sources_header(args):
+    reg, _, errors = _checked_registry()
+    if not reg:
+        sys.exit("没有有效的登记记录，未生成页头。")
+    lines = ["Status: current", "Sources:"]
+    for key in dict.fromkeys(_ref_key(_check_path(p)) for p in args.files):
+        if key not in reg:
+            sys.exit("来源未登记、路径不安全或登记异常，请先检查账本。")
+        row = reg[key]
+        version = row.get("version")
+        if (row.get("status") != "current" or row.get("superseded_by")
+                or not isinstance(version, str) or not version.strip() or version != version.strip()
+                or key != key.strip() or re.search(r"[|\x00-\x1f\x7f\ud800-\udfff]", key + version)):
+            sys.exit(f"./{key} 不是可直接引用的现行记录，未生成页头。")
+        try:
+            if not os.path.isfile(row["path"]) or _sha256(row["path"]) != row["sha256"]:
+                raise ValueError
+        except (OSError, ValueError):
+            sys.exit(f"./{key} 与登记不符或不可读，未生成页头。")
+        lines.append(f"- ./{key.replace(os.sep, '/')} | {row['sha256'][:8]} | {version}")
+    if errors:
+        print(f"其他异常登记 {len(errors)} 条，详见 kb check。", file=sys.stderr)
+    print("\n".join(lines))
+
+
+def _page_header(page):
+    """只认三列式页头。区分没有 Sources 和写了但无法确定来源。"""
+    status, entries, blank = "", None, False
+    with open(page, encoding="utf-8-sig") as f:
+        for n, line in enumerate(iter(lambda: f.readline(8193), ""), 1):
+            if n > 512 or len(line) > 8192:
+                raise ValueError
+            line = line.strip()
+            if entries is not None:
+                if not line:
+                    blank = True
+                    continue
+                if line.startswith(("- ", "* ")) and (not blank or "|" in line):
+                    entries.append((n, line[2:].strip()))
+                    blank = False
+                    continue
+                if not blank and not line.startswith(("#", "---", "```", "~~~")):
+                    entries.append((n, ""))
+                break
+            if n > 12 or line.startswith(("```", "~~~", "## ")):
+                break
+            field = re.fullmatch(r"(?:[-*]\s+)?(Status|Sources)\s*[:：]\s*(.*)", line, re.I)
+            if field and field[1].lower() == "status":
+                status = field[2].strip().lower() if not status else "ambiguous"
+            elif field:
+                entries = []
+                if field[2].strip():
+                    entries.append((n, ""))  # 未约定的行内格式不能当作无来源
+                    break
+    return status, entries
+
+
+def _replacement_ends(reg):
+    """沿账本的替代链找到现行版。断链、循环和矛盾状态不推断终点。"""
+    ends = {}
+    for start in reg:
+        chain = set()
+        p = start
+        while p in reg and p not in chain and p not in ends:
+            row = reg[p]
+            chain.add(p)
+            if row.get("status") != "superseded":
+                ends[p] = p if row.get("status") == "current" and not row.get("superseded_by") else None
+                break
+            p = _ref_key(row.get("superseded_by"))
+        ends.update(dict.fromkeys(chain, ends.get(p)))
+    return ends
+
+
+def _index_hits(reasons):
+    """只解析导航中常用的 Markdown 行内链接，永不按链接打开文件。"""
+    from urllib.parse import unquote
+    index = os.path.join("knowledge", "index.md")
+    if not _check_path(index):
+        print("[未核对] knowledge/index.md 是链接。")
+        return
+    if not os.path.exists(index):
+        return
+    try:
+        if not os.path.isfile(index):
+            raise ValueError
+        fence = ""
+        with open(index, encoding="utf-8-sig") as f:
+            for n, line in enumerate(f, 1):
+                if line.lstrip().startswith(("```", "~~~")):
+                    mark = line.lstrip()[:3]
+                    fence = "" if fence == mark else fence or mark
+                    continue
+                if fence:
+                    continue
+                line = re.sub(r"`[^`]*`", "", line)
+                for dest in re.findall(r"(?<!!)\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()]|\([^()]*\))+)\)", line):
+                    dest = re.sub(r'\s+"[^"]*"$', "", dest.strip()).strip("<>")
+                    path = unquote(re.split(r"[?#]", dest, 1)[0])
+                    if not path or os.path.isabs(path) or re.match(r"^[A-Za-z][\w+.-]*:", path):
+                        continue
+                    key = _ref_key(os.path.normpath(os.path.join("knowledge", path)))
+                    if key in reasons:
+                        print(f"  [导航链接] ./{index} L{n} ← ./{key}　" + "，".join(reasons[key]))
+                        yield key
+    except (OSError, ValueError):
+        print("[未核对] knowledge/index.md 无法读取。")
+
+
+def _impact(reg, reasons, target):
+    if target:
+        print(f"仅预览 ./{target} 的可识别直接引用。")
+    ends = _replacement_ends(reg)
+    for key, end in ends.items():
+        if (not target or key == target) and key != end:
+            reasons[key].append(f"已被 ./{end} 取代" if end else "登记状态或替代关系异常，待核实")
+    nav = list(_index_hits(reasons))
+    root = os.path.join("knowledge", "pages")
+    pages, skipped = [], {}
+    if not _check_path(root):
+        print("[未核对] knowledge/pages 是链接。")
+    elif os.path.isdir(root):
+        pages, skipped = _walk_files([root])
+    elif not os.path.lexists(root):
+        print("无 knowledge/pages，本次只查导航。")
+    else:
+        print("[未核对] knowledge/pages 不是可读目录。")
+    counts, referenced = defaultdict(set), set(nav)
+    total = 0
+
+    def report(label, detail):
+        counts[label].add(page)
+        print(f"  [{label}] ./{page} {detail}")
+
+    for page in pages:
+        if not page.lower().endswith(".md"):
+            continue
+        total += 1
+        try:
+            if not _check_path(page) or not os.path.isfile(page):
+                raise ValueError
+            status, items = _page_header(page)
+        except (OSError, ValueError):
+            if not target:
+                report("待核实", "页头不可读、过长或路径不安全")
+            continue
+        if items is None:
+            counts["无来源"].add(page)
+            continue
+        if not items and not target:
+            report("待核实", "Sources 没有条目")
+        for n, entry in items:
+            fields = [s.strip() for s in entry.split("|")]
+            key = _ref_key(fields[0])
+            if target and key != target:
+                continue
+            if not key or re.match(r"!?\[.*\]\(", fields[0]):
+                report("待核实", f"L{n} 路径须为工作区相对路径，按“路径 | 指纹 | 版本”填写")
+                continue
+            if len(fields) != 3 or not re.fullmatch("[a-fA-F0-9]{8,64}", fields[1]) or not fields[2]:
+                report("待核实", f"L{n} 需要标准来源行“路径 | 指纹 | 版本”")
+                continue
+            if key not in reg:
+                report("待核实", f"L{n} 来源未登记或登记异常")
+                continue
+            referenced.add(key)
+            src, sha, version = reg[key], fields[1].lower(), fields[2]
+            why = list(reasons.get(key, ()))
+            if status not in ("", "current", "superseded"):
+                report("待核实", f"L{n} 页头状态不明确")
+            if not src["sha256"].startswith(sha):
+                why.append(f"页内指纹 {sha} 与登记 {src['sha256'][:len(sha)]} 不同")
+            if not isinstance(src.get("version"), str) or not src["version"].strip():
+                report("待核实", f"L{n} ./{key} 登记版本缺失或格式异常")
+            elif version != src["version"]:
+                why.append("页内版本与登记版本不同")
+            if why:
+                label = "历史页" if status == "superseded" else "需复核"
+                report(label if ends[key] else "待核实", f"L{n} ← ./{key}　" + "，".join(why))
+
+    for key, why in reasons.items():
+        if key not in referenced:
+            print(f"  [未见页头或导航引用] ./{key}（{'，'.join(why)}），请用 kb grep 补查正文和其他链接。")
+    print(f"检查知识页 {total} 页｜需复核的导航链接 {len(nav)} 条｜页头直接引用中需复核 {len(counts['需复核'])}，历史页提示 {len(counts['历史页'])}"
+          + ("" if target else f"，待核实 {len(counts['待核实'])}，无来源页 {len(counts['无来源'])}")
+          + _skip_note(skipped) + "。仅查标准页头与导航行内链接，未核对正文或间接引用。")
+
+
+def cmd_check(args):
+    reg, seen, errors = _checked_registry()
+    if reg is None:
+        print("没有 knowledge/sources.json（直检模式，不需要核对登记）。")
+        if args.impact is not None:
+            print("[未核对] 没有登记账本，无法追踪知识页。")
+        return
+    if errors:
+        print(f"异常登记 {len(errors)} 条，已跳过，其他原件继续核对。")
+        for n in sorted(errors):
+            print(f"  [未核对] 第 {n} 条 {errors[n]}")
+    reasons = defaultdict(list)
+    target = None
+    if args.impact:
+        target = _ref_key(_check_path(args.impact))
+        if target not in reg:
+            sys.exit("[未核对] 指定的旧原件未登记、登记异常或路径不安全。")
+        reasons[target].append("拟更新，尚未执行")
+    res = {"changed": [], "missing": [], "unregistered_raw": []}
+    for key, s in reg.items():
+        p = s["path"]
+        try:
+            if not os.path.isfile(p):
+                raise FileNotFoundError
+            digest = _sha256(p)
+        except OSError as err:
+            detail = "原件缺失或非普通文件" if isinstance(err, FileNotFoundError) else "原件不可读"
+            res["missing"].append(f"./{p}（{detail}）")
+        else:
+            if digest == s["sha256"]:
+                continue
+            change = f"登记 {s['sha256'][:8]}，现在 {digest[:8]}"
+            res["changed"].append(f"./{p}（{change}）")
+            detail = "原件改动，" + change
+        if args.impact is not None and (not target or key == target):
+            reasons[key].append(detail)
+    folders = {os.path.dirname(s["path"]) for s in reg.values() if not s["path"].startswith("knowledge" + os.sep)}
+    folders = {f for f in folders if f and f != "." and os.path.isdir(f)}
+    if _check_path(RAW_DIR) and os.path.isdir(RAW_DIR):
         folders.add(RAW_DIR)
     for p in _walk_files(sorted(folders))[0] if folders else []:
-        if p not in reg and os.path.basename(p) not in JUNK_FILES and not os.path.basename(p).startswith("~$"):
+        if _ref_key(p) not in seen and os.path.basename(p) not in JUNK_FILES and not os.path.basename(p).startswith("~$"):
             res["unregistered_raw"].append(f"./{p}")
-    print(f"已登记 {len(sources)} 条｜被改动 {len(res['changed'])}，缺失 {len(res['missing'])}，"
+    print(f"已登记 {len(reg)} 条｜被改动 {len(res['changed'])}，缺失 {len(res['missing'])}，"
           f"资料文件夹里新出现未登记 {len(res['unregistered_raw'])}")
     for k, label in (("changed", "被改动（引用它的页可能过期）"), ("missing", "缺失"), ("unregistered_raw", "未登记")):
         for x in res[k][:30]:
             print(f"  [{label}] {x}")
+    if args.impact is not None:
+        _impact(reg, reasons, target)
 
 
 # ----------------------------------------------------------------------------- 快照与撤销
@@ -1703,7 +1981,11 @@ def main():
     p.add_argument("--version", required=True)
     p.add_argument("--supersedes", default=None)
 
-    sub.add_parser("check", help="核对已登记资料")
+    p = sub.add_parser("sources-header", help="只读核对指定原件并打印标准知识页页头")
+    p.add_argument("files", nargs="+")
+
+    p = sub.add_parser("check", help="核对已登记资料")
+    p.add_argument("--impact", nargs="?", const="", metavar="旧原件", help="定位需复核的知识页，可指定拟更新的已登记旧原件")
 
     p = sub.add_parser("snapshot", help="写前留底 / 写后封存")
     p.add_argument("paths", nargs="*")
@@ -1722,7 +2004,7 @@ def main():
 
     args = ap.parse_args()
     fn = {"status": cmd_status, "probe": cmd_probe, "grep": cmd_grep, "quote": cmd_quote, "read": cmd_read,
-          "register": cmd_register, "check": cmd_check, "snapshot": cmd_snapshot, "rollback": cmd_rollback,
+          "register": cmd_register, "sources-header": cmd_sources_header, "check": cmd_check, "snapshot": cmd_snapshot, "rollback": cmd_rollback,
           "remote-parse": cmd_remote_parse}.get(args.cmd)
     if not fn:
         ap.print_help()
